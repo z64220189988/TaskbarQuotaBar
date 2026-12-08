@@ -20,9 +20,11 @@ internal sealed class PetBarForm : Form
     private const int ULW_ALPHA = 0x00000002;
     private const byte AC_SRC_OVER = 0x00;
     private const byte AC_SRC_ALPHA = 0x01;
+    private static readonly IntPtr HWND_TOP = IntPtr.Zero;
     private static readonly IntPtr HWND_TOPMOST = new(-1);
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_SHOWWINDOW = 0x0040;
+    private const uint SWP_NOOWNERZORDER = 0x0200;
     private const int MaxPets = 6;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -114,6 +116,7 @@ internal sealed class PetBarForm : Form
         _onVisibilityChanged = onVisibilityChanged;
 
         AutoScaleMode = AutoScaleMode.None;
+        TopMost = true;
         StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -321,7 +324,10 @@ internal sealed class PetBarForm : Form
         _dragging = true;
         _dragMoved = false;
         _dragStartMouse = Cursor.Position;
-        _dragStartFormLoc = Location;
+        if (GetWindowRect(Handle, out var r))
+            _dragStartFormLoc = new Point(r.Left, r.Top);
+        else
+            _dragStartFormLoc = Location;
     }
 
     private void OnPetMouseMove(object? sender, MouseEventArgs e)
@@ -379,13 +385,25 @@ internal sealed class PetBarForm : Form
             return;
         }
 
-        var center = new Point(Left + Width / 2, Top + Height / 2);
+        GetWindowRect(Handle, out var curRect);
+        int curLeft = curRect.Left;
+        int curTop = curRect.Top;
+        var center = new Point(curLeft + Width / 2, curTop + Height / 2);
         var screens = Screen.AllScreens;
         var target = Screen.FromPoint(center);
         int idx = Array.FindIndex(screens, s => s.DeviceName == target.DeviceName);
         if (idx >= 0) _settings.PetScreenIndex = idx;
 
-        _settings.PetOffsetX = MathEx.Clamp(Left - target.Bounds.Left, 0, Math.Max(0, target.Bounds.Width - Width));
+        int tbLeft = target.Bounds.Left;
+        int tbWidth = target.Bounds.Width;
+        var tbHwnd = FindTargetTaskbar(target);
+        if (tbHwnd != IntPtr.Zero && IsWindow(tbHwnd) && GetWindowRect(tbHwnd, out var tbRect))
+        {
+            tbLeft = tbRect.Left;
+            tbWidth = Math.Max(Width, tbRect.Right - tbRect.Left);
+        }
+
+        _settings.PetOffsetX = MathEx.Clamp(curLeft - tbLeft, 0, Math.Max(0, tbWidth - Width));
         _settings.Save();
         PositionOnTaskbar();
     }
@@ -574,14 +592,13 @@ internal sealed class PetBarForm : Form
         int absX = tbLeft + MathEx.Clamp(_settings.PetOffsetX, 0, Math.Max(0, tbWidth - Width));
         int absY = tbTop + Math.Max(0, (tbHeight - Height) / 2);
 
-        TopMost = true;
-        SetWindowPos(Handle, HWND_TOPMOST, absX, absY, Width, Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(Handle, HWND_TOPMOST, absX, absY, Width, Height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
     }
 
     private void EnsureTopMost()
     {
-        if (Visible && IsHandleCreated && !IsDisposed)
-            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (Visible && IsHandleCreated && !IsDisposed && !_dragging)
+            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
     private static bool IsLightTaskbar()

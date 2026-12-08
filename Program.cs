@@ -400,9 +400,11 @@ internal sealed class QuotaBarForm : Form
     private const int ULW_ALPHA = 0x00000002;
     private const byte AC_SRC_OVER = 0x00;
     private const byte AC_SRC_ALPHA = 0x01;
+    private static readonly IntPtr HWND_TOP = IntPtr.Zero;
     private static readonly IntPtr HWND_TOPMOST = new(-1);
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_SHOWWINDOW = 0x0040;
+    private const uint SWP_NOOWNERZORDER = 0x0200;
     private const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "TaskbarQuotaBar";
 
@@ -506,6 +508,7 @@ internal sealed class QuotaBarForm : Form
         ApplyAutoStart(_settings.AutoStart);
 
         AutoScaleMode = AutoScaleMode.None;
+        TopMost = true;
         StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -583,9 +586,9 @@ internal sealed class QuotaBarForm : Form
 
         Shown += (_, _) =>
         {
+            if (_settings.ShowCat) _petBar.SetBarVisible(true);
             AttachAndPosition();
             RenderLayered();
-            if (_settings.ShowCat) _petBar.SetBarVisible(true);
             _ = RefreshQuotasAsync();
             _ = StartupCheckUpdateAsync();
         };
@@ -884,15 +887,14 @@ internal sealed class QuotaBarForm : Form
         int absX = tbLeft + MathEx.Clamp(_settings.OffsetX, 0, Math.Max(0, tbWidth - Width));
         int absY = tbTop + Math.Max(0, (tbHeight - Height) / 2);
 
-        TopMost = true;
-        SetWindowPos(Handle, HWND_TOPMOST, absX, absY, Width, Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(Handle, HWND_TOPMOST, absX, absY, Width, Height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
         WriteDiag($"TopMost screen={screen.DeviceName} tb=({tbLeft},{tbTop},{tbWidth}x{tbHeight}) absPos=({absX},{absY})");
     }
 
     private void EnsureAttached()
     {
-        if (!IsHandleCreated || IsDisposed) return;
-        SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!IsHandleCreated || IsDisposed || _dragging) return;
+        SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
     private void OnBarMouseDown(object? sender, MouseEventArgs e)
@@ -901,7 +903,10 @@ internal sealed class QuotaBarForm : Form
         _dragging = true;
         _dragMoved = false;
         _dragStartMouse = Cursor.Position;
-        _dragStartFormLoc = Location;
+        if (GetWindowRect(Handle, out var r))
+            _dragStartFormLoc = new Point(r.Left, r.Top);
+        else
+            _dragStartFormLoc = Location;
     }
 
     private void OnBarMouseMove(object? sender, MouseEventArgs e)
@@ -931,13 +936,25 @@ internal sealed class QuotaBarForm : Form
         _dragging = false;
         if (!_dragMoved) return;
 
-        var center = new Point(Left + Width / 2, Top + Height / 2);
+        GetWindowRect(Handle, out var curRect);
+        int curLeft = curRect.Left;
+        int curTop = curRect.Top;
+        var center = new Point(curLeft + Width / 2, curTop + Height / 2);
         var screens = Screen.AllScreens;
         var target = Screen.FromPoint(center);
         int idx = Array.FindIndex(screens, s => s.DeviceName == target.DeviceName);
         if (idx >= 0) _settings.ScreenIndex = idx;
 
-        _settings.OffsetX = MathEx.Clamp(Left - target.Bounds.Left, 0, Math.Max(0, target.Bounds.Width - Width));
+        int tbLeft = target.Bounds.Left;
+        int tbWidth = target.Bounds.Width;
+        var tbHwnd = FindTargetTaskbar(target);
+        if (tbHwnd != IntPtr.Zero && IsWindow(tbHwnd) && GetWindowRect(tbHwnd, out var tbRect))
+        {
+            tbLeft = tbRect.Left;
+            tbWidth = Math.Max(Width, tbRect.Right - tbRect.Left);
+        }
+
+        _settings.OffsetX = MathEx.Clamp(curLeft - tbLeft, 0, Math.Max(0, tbWidth - Width));
         _settings.Save();
         AttachAndPosition();
     }
