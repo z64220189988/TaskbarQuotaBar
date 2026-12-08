@@ -40,6 +40,13 @@ if ($Launch) {
             Start-Sleep -Milliseconds 500
         }
     }
-    Start-Process -FilePath $exePath
-    Write-Host "Updated and launched: $exePath"
+    # Launch on user's active interactive desktop via one-shot scheduled task
+    $ErrorActionPreference = "Continue"
+    $taskName = "TaskbarQuotaBar_LaunchOnce"
+    cmd /c "schtasks /Delete /TN $taskName /F >nul 2>&1"
+    cmd /c "schtasks /Create /TN $taskName /TR `"`"$exePath`"`" /SC ONCE /ST 23:59 /F /IT >nul 2>&1"
+    cmd /c "schtasks /Run /TN $taskName >nul 2>&1"
+    Start-Sleep -Seconds 2
+    cmd /c "schtasks /Delete /TN $taskName /F >nul 2>&1"
+    Write-Host "Updated and launched on interactive desktop: $exePath"
 }
