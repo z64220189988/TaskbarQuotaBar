@@ -113,6 +113,7 @@ internal sealed class PetBarForm : Form
         _settings = settings;
         _onVisibilityChanged = onVisibilityChanged;
 
+        AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;

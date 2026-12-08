@@ -19,7 +19,7 @@ internal sealed class UpdateCheckResult
 
 internal static class AppUpdater
 {
-    public const string CurrentVersion = "1.0.0";
+    public const string CurrentVersion = "1.0.1";
     public const string RepoOwner = "z64220189988";
     public const string RepoName = "TaskbarQuotaBar";
     private const string AssetExeName = "TaskbarQuotaBar.exe";

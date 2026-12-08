@@ -505,6 +505,7 @@ internal sealed class QuotaBarForm : Form
         _claude = LoadClaudeCache() ?? new ProviderQuota();
         ApplyAutoStart(_settings.AutoStart);
 
+        AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
