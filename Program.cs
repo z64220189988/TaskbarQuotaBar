@@ -476,6 +476,12 @@ internal sealed class QuotaBarForm : Form
     [DllImport("gdi32.dll")]
     private static extern bool DeleteObject(IntPtr hObject);
 
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    private const int SW_HIDE = 0;
+    private const int SW_SHOWNOACTIVATE = 4;
+
     private readonly QuotaFetcher _fetcher = new();
     private readonly AppSettings _settings;
     private readonly PetBarForm _petBar;
@@ -500,6 +506,7 @@ internal sealed class QuotaBarForm : Form
     private Point _dragStartMouse;
     private Point _dragStartFormLoc;
     private bool _isFetching;
+    private bool _hiddenForFullscreen;
 
     public QuotaBarForm()
     {
@@ -580,7 +587,7 @@ internal sealed class QuotaBarForm : Form
         _pollTimer.Tick += (_, _) => _ = RefreshQuotasAsync();
         _pollTimer.Start();
 
-        _attachTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+        _attachTimer = new System.Windows.Forms.Timer { Interval = 450 };
         _attachTimer.Tick += (_, _) => EnsureAttached();
         _attachTimer.Start();
 
@@ -894,6 +901,30 @@ internal sealed class QuotaBarForm : Form
     private void EnsureAttached()
     {
         if (!IsHandleCreated || IsDisposed || _dragging) return;
+        var screens = Screen.AllScreens;
+        if (screens.Length > 0)
+        {
+            var screen = screens[GetTargetScreenIndex()];
+            bool fs = FullscreenDetector.IsScreenFullscreen(screen, Handle, _petBar.IsHandleCreated ? _petBar.Handle : IntPtr.Zero);
+            if (fs)
+            {
+                if (!_hiddenForFullscreen)
+                {
+                    _hiddenForFullscreen = true;
+                    _toolTip.Hide(this);
+                    ShowWindow(Handle, SW_HIDE);
+                }
+                return;
+            }
+            if (_hiddenForFullscreen)
+            {
+                _hiddenForFullscreen = false;
+                ShowWindow(Handle, SW_SHOWNOACTIVATE);
+                AttachAndPosition();
+                RenderLayered();
+                return;
+            }
+        }
         SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 

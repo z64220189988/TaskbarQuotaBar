@@ -72,6 +72,12 @@ internal sealed class PetBarForm : Form
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    private const int SW_HIDE = 0;
+    private const int SW_SHOWNOACTIVATE = 4;
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UpdateLayeredWindow(
         IntPtr hwnd, IntPtr hdcDst, IntPtr pptDst, ref SIZE psize,
@@ -109,6 +115,7 @@ internal sealed class PetBarForm : Form
     private Point _dragStartMouse;
     private Point _dragStartFormLoc;
     private int _saveCountdown = 30;
+    private bool _hiddenForFullscreen;
 
     public PetBarForm(AppSettings settings, Action onVisibilityChanged)
     {
@@ -159,7 +166,7 @@ internal sealed class PetBarForm : Form
         _animTimer = new System.Windows.Forms.Timer { Interval = 180 };
         _animTimer.Tick += OnAnimTick;
 
-        _topTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+        _topTimer = new System.Windows.Forms.Timer { Interval = 450 };
         _topTimer.Tick += (_, _) => EnsureTopMost();
         _topTimer.Start();
 
@@ -201,6 +208,7 @@ internal sealed class PetBarForm : Form
     {
         _settings.ShowCat = show;
         _settings.Save();
+        _hiddenForFullscreen = false;
         if (show)
         {
             if (!Visible) Show();
@@ -597,7 +605,33 @@ internal sealed class PetBarForm : Form
 
     private void EnsureTopMost()
     {
-        if (Visible && IsHandleCreated && !IsDisposed && !_dragging)
+        if (!IsHandleCreated || IsDisposed || _dragging || !_settings.ShowCat) return;
+        var screens = Screen.AllScreens;
+        if (screens.Length > 0)
+        {
+            var screen = screens[GetTargetScreenIndex()];
+            bool fs = FullscreenDetector.IsScreenFullscreen(screen, Handle);
+            if (fs)
+            {
+                if (!_hiddenForFullscreen)
+                {
+                    _hiddenForFullscreen = true;
+                    _animTimer.Stop();
+                    ShowWindow(Handle, SW_HIDE);
+                }
+                return;
+            }
+            if (_hiddenForFullscreen)
+            {
+                _hiddenForFullscreen = false;
+                ShowWindow(Handle, SW_SHOWNOACTIVATE);
+                PositionOnTaskbar();
+                _animTimer.Start();
+                RenderLayered();
+                return;
+            }
+        }
+        if (Visible)
             SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
