@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -146,19 +147,26 @@ internal sealed class QuotaFetcher
     {
         try
         {
-            var token = ReadClaudeAccessToken();
+            // Desktop-app sessions don't renew ~/.claude/.credentials.json, so renew it ourselves when expired
+            var (token, refreshError) = await GetClaudeAccessTokenAsync(forceRefresh: false);
             if (string.IsNullOrWhiteSpace(token))
             {
-                return new ProviderQuota { Ok = false, Error = "找不到 Claude Code 登入憑證" };
+                return new ProviderQuota { Ok = false, Error = refreshError ?? "找不到 Claude Code 登入憑證" };
             }
 
-            using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
-            req.Headers.UserAgent.ParseAdd("TaskbarQuotaBar/1.0");
+            var (resp, body) = await SendClaudeUsageAsync(token!);
+            if (resp.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                resp.Dispose();
+                (token, refreshError) = await GetClaudeAccessTokenAsync(forceRefresh: true);
+                if (string.IsNullOrWhiteSpace(token))
+                {
+                    return new ProviderQuota { Ok = false, Error = refreshError ?? "Claude 登入已失效" };
+                }
+                (resp, body) = await SendClaudeUsageAsync(token!);
+            }
 
-            using var resp = await _http.SendAsync(req);
-            var body = await resp.Content.ReadAsStringAsync();
+            using var _ = resp;
             if (!resp.IsSuccessStatusCode)
             {
                 int status = (int)resp.StatusCode;
@@ -204,15 +212,124 @@ internal sealed class QuotaFetcher
         }
     }
 
-    private static string? ReadClaudeAccessToken()
+    private async Task<(HttpResponseMessage Resp, string Body)> SendClaudeUsageAsync(string token)
     {
-        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var path = Path.Combine(userProfile, ".claude", ".credentials.json");
-        if (!File.Exists(path)) return null;
+        using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
+        req.Headers.UserAgent.ParseAdd("TaskbarQuotaBar/1.0");
+        var resp = await _http.SendAsync(req);
+        var body = await resp.Content.ReadAsStringAsync();
+        return (resp, body);
+    }
 
-        var root = JsonEx.ParseObject(File.ReadAllText(path));
+    // Same OAuth client and token endpoint Claude Code itself uses to renew its login
+    private const string ClaudeOAuthClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+    private const string ClaudeOAuthTokenUrl = "https://platform.claude.com/v1/oauth/token";
+    private static readonly SemaphoreSlim s_claudeRefreshLock = new(1, 1);
+
+    private static string ClaudeCredentialsPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
+
+    private sealed class ClaudeCredentials
+    {
+        public string? AccessToken { get; set; }
+        public string? RefreshToken { get; set; }
+        public DateTimeOffset? ExpiresAt { get; set; }
+        public bool IsExpiringSoon => ExpiresAt is DateTimeOffset e && e <= DateTimeOffset.Now.AddMinutes(2);
+    }
+
+    private static ClaudeCredentials? ReadClaudeCredentials()
+    {
+        if (!File.Exists(ClaudeCredentialsPath)) return null;
+        var root = JsonEx.ParseObject(File.ReadAllText(ClaudeCredentialsPath));
         var oauth = JsonEx.GetObject(root, "claudeAiOauth");
-        return JsonEx.GetString(oauth, "accessToken");
+        if (oauth is null) return null;
+
+        DateTimeOffset? expiresAt = null;
+        if (oauth.TryGetValue("expiresAt", out var raw) && raw is not null)
+        {
+            try { expiresAt = DateTimeOffset.FromUnixTimeMilliseconds(Convert.ToInt64(raw, CultureInfo.InvariantCulture)); } catch { }
+        }
+        return new ClaudeCredentials
+        {
+            AccessToken = JsonEx.GetString(oauth, "accessToken"),
+            RefreshToken = JsonEx.GetString(oauth, "refreshToken"),
+            ExpiresAt = expiresAt
+        };
+    }
+
+    private async Task<(string? Token, string? Error)> GetClaudeAccessTokenAsync(bool forceRefresh)
+    {
+        var creds = ReadClaudeCredentials();
+        if (creds is null || string.IsNullOrWhiteSpace(creds.AccessToken)) return (null, null);
+        if (!forceRefresh && !creds.IsExpiringSoon) return (creds.AccessToken, null);
+
+        await s_claudeRefreshLock.WaitAsync();
+        try
+        {
+            // Claude Code may have renewed it in the meantime; re-read before spending the refresh token
+            var latest = ReadClaudeCredentials() ?? creds;
+            if (latest.AccessToken != creds.AccessToken && !latest.IsExpiringSoon) return (latest.AccessToken, null);
+            if (string.IsNullOrWhiteSpace(latest.RefreshToken)) return (null, "Claude 登入已過期，開一次 Claude Code 就會恢復");
+
+            var payload = JsonEx.Serialize(new Dictionary<string, object>
+            {
+                ["grant_type"] = "refresh_token",
+                ["refresh_token"] = latest.RefreshToken!,
+                ["client_id"] = ClaudeOAuthClientId
+            });
+            using var req = new HttpRequestMessage(HttpMethod.Post, ClaudeOAuthTokenUrl)
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            req.Headers.UserAgent.ParseAdd("TaskbarQuotaBar/1.0");
+            using var resp = await _http.SendAsync(req);
+            var body = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                // Another process may have rotated the refresh token just now
+                var again = ReadClaudeCredentials();
+                if (again is not null && again.RefreshToken != latest.RefreshToken && !again.IsExpiringSoon)
+                    return (again.AccessToken, null);
+                return (null, (int)resp.StatusCode == 429
+                    ? "Claude 登入更新被限流，稍後重試"
+                    : "Claude 登入已過期，開一次 Claude Code 就會恢復");
+            }
+
+            var json = JsonEx.ParseObject(body);
+            var newAccess = JsonEx.GetString(json, "access_token");
+            if (string.IsNullOrWhiteSpace(newAccess)) return (null, "Claude 登入更新回傳格式異常");
+            var newRefresh = JsonEx.GetString(json, "refresh_token");
+            var expiresIn = JsonEx.GetDouble(json, "expires_in") ?? 3600;
+
+            SaveClaudeCredentials(newAccess!, newRefresh, DateTimeOffset.Now.AddSeconds(expiresIn));
+            return (newAccess, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Claude 登入更新失敗：{ex.Message}");
+        }
+        finally
+        {
+            s_claudeRefreshLock.Release();
+        }
+    }
+
+    private static void SaveClaudeCredentials(string accessToken, string? refreshToken, DateTimeOffset expiresAt)
+    {
+        // Rewrite only the token fields and keep everything else Claude Code stores in the file
+        var root = JsonEx.ParseObject(File.ReadAllText(ClaudeCredentialsPath)) ?? new Dictionary<string, object>();
+        var oauth = JsonEx.GetObject(root, "claudeAiOauth") ?? new Dictionary<string, object>();
+        oauth["accessToken"] = accessToken;
+        if (!string.IsNullOrWhiteSpace(refreshToken)) oauth["refreshToken"] = refreshToken!;
+        oauth["expiresAt"] = expiresAt.ToUnixTimeMilliseconds();
+        root["claudeAiOauth"] = oauth;
+
+        var tmp = ClaudeCredentialsPath + ".tmp";
+        File.WriteAllText(tmp, JsonEx.Serialize(root), new UTF8Encoding(false));
+        File.Copy(tmp, ClaudeCredentialsPath, overwrite: true);
+        File.Delete(tmp);
     }
 
     public async Task<ProviderQuota> FetchAntigravityAsync()
@@ -512,6 +629,7 @@ internal sealed class QuotaBarForm : Form
     {
         _settings = AppSettings.Load();
         _claude = LoadClaudeCache() ?? new ProviderQuota();
+        ClearPassedWindows(_claude);
         ApplyAutoStart(_settings.AutoStart);
 
         AutoScaleMode = AutoScaleMode.None;
@@ -1102,12 +1220,30 @@ internal sealed class QuotaBarForm : Form
                 _antigravity = freshAg;
             }
 
+            ClearPassedWindows(_claude);
+            ClearPassedWindows(_antigravity);
             UpdateTooltip();
             RenderLayered();
         }
         finally
         {
             _isFetching = false;
+        }
+    }
+
+    // When showing old numbers, a window whose reset time has passed is back to 0%
+    private static void ClearPassedWindows(ProviderQuota q)
+    {
+        var now = DateTimeOffset.Now;
+        if (q.FiveHourReset is DateTimeOffset fh && fh <= now)
+        {
+            q.FiveHourPercent = 0;
+            q.FiveHourReset = null;
+        }
+        if (q.SevenDayReset is DateTimeOffset sd && sd <= now)
+        {
+            q.SevenDayPercent = 0;
+            q.SevenDayReset = null;
         }
     }
 
