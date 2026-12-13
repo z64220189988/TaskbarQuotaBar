@@ -29,6 +29,15 @@ internal static class Program
             return RunUpdateTest().GetAwaiter().GetResult();
         }
 
+        if (args.Any(a => a.Equals("--sign-in", StringComparison.OrdinalIgnoreCase)))
+        {
+            // Same sign-in as clicking the bar, from the command line (for checking it works)
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var r = ClaudeAuth.SignInWithBrowserAsync(http, TimeSpan.FromMinutes(5)).GetAwaiter().GetResult();
+            Console.WriteLine($"SIGNIN: ok={r.Ok} account={r.AccountUuid} email={r.Email} err={r.Error}");
+            return r.Ok ? 0 : 1;
+        }
+
         if (args.Any(a => a.Equals("--test-layout", StringComparison.OrdinalIgnoreCase)))
         {
             return LayoutTest.Run();
@@ -745,11 +754,52 @@ internal sealed class QuotaBarForm : Form
         catch { }
     }
 
+    private static readonly HttpClient s_loginHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private bool _signingIn;
+
+    // Opens Claude's sign-in page in the browser; once approved, that account's numbers show and later
+    // switches to it in the Claude desktop app are followed with nothing else to do
+    private async Task SignInClaudeAsync()
+    {
+        if (_signingIn) return;
+        _signingIn = true;
+        try
+        {
+            WriteDiag("sign-in started");
+            var r = await ClaudeAuth.SignInWithBrowserAsync(s_loginHttp, TimeSpan.FromMinutes(5));
+            WriteDiag($"sign-in ok={r.Ok} err={r.Error}");
+            var current = ClaudeAuth.ReadCurrentAccount();
+            string msg;
+            var icon = ToolTipIcon.Info;
+            if (!r.Ok)
+            {
+                msg = r.Error ?? L.T("登入失敗", "Sign-in failed");
+                icon = ToolTipIcon.Warning;
+            }
+            else if (current is not null && current.Uuid != r.AccountUuid)
+            {
+                var other = r.Email ?? L.T("另一個帳號", "another account");
+                var want = current.Email ?? L.T("Claude 目前用的帳號", "the account Claude uses now");
+                msg = L.T($"登入的是 {other}，不是 {want}。請在瀏覽器的 Claude 網頁切到 {want}，再點一次額度條",
+                    $"Signed in {other}, not {want}. Switch to {want} on the Claude website, then click the bar again");
+                icon = ToolTipIcon.Warning;
+            }
+            else msg = L.T($"已登入 {r.Email ?? current?.Email}", $"Signed in {r.Email ?? current?.Email}");
+            _trayIcon.ShowBalloonTip(8000, "Claude", msg, icon);
+            await RefreshQuotasAsync(forceClaude: true);
+        }
+        finally
+        {
+            _signingIn = false;
+        }
+    }
+
     private ContextMenuStrip BuildContextMenu()
     {
         var menu = new ContextMenuStrip();
 
         menu.Items.Add(L.T("立即重新整理", "Refresh now"), null, (_, _) => _ = RefreshQuotasAsync(forceClaude: true));
+        menu.Items.Add(L.T("登入目前的 Claude 帳號", "Sign in current Claude account"), null, (_, _) => _ = SignInClaudeAsync());
 
         var remainingItem = new ToolStripMenuItem(L.T("顯示剩餘 %（否則顯示已用 %）", "Show remaining % (otherwise used %)"))
         {
@@ -1138,7 +1188,13 @@ internal sealed class QuotaBarForm : Form
         }
         if (!_dragging) return;
         _dragging = false;
-        if (!_dragMoved) return;
+        if (!_dragMoved)
+        {
+            // A plain click while Claude shows "--" for lack of a sign-in: sign this account in
+            WriteDiag($"click needsLogin={_claude.NeedsLogin} ok={_claude.Ok}");
+            if (_claude.NeedsLogin) _ = SignInClaudeAsync();
+            return;
+        }
 
         GetWindowRect(Handle, out var curRect);
         var center = new Point(curRect.Left + Width / 2, curRect.Top + Height / 2);

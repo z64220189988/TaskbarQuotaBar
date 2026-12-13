@@ -51,7 +51,7 @@ internal static class ClaudePaths
     public static bool LooksInstalled => Directory.Exists(ConfigDir) || File.Exists(GlobalConfigPath);
 }
 
-internal static class ClaudeAuth
+internal static partial class ClaudeAuth
 {
     // Same OAuth client and token endpoint Claude Code itself uses to renew its login
     private const string OAuthClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -274,12 +274,12 @@ internal static class ClaudeAuth
 
     // The account's email is already in the hover title, so the message does not repeat it
     public static string NotLoggedInMessage(string? email) => L.T(
-        "這個帳號還沒在命令列登入過：開終端機輸入 claude，再輸入 /login",
-        "This account has not signed in to the Claude Code CLI yet: open a terminal, run claude, then type /login");
+        "這個帳號還沒登入：點一下額度條，在瀏覽器按授權",
+        "This account is not signed in yet: click the bar, then approve in the browser");
 
     private static string ExpiredMessage => L.T(
-        "這個帳號的登入已失效：開終端機輸入 claude，再輸入 /login",
-        "This account's sign-in is no longer valid: open a terminal, run claude, then type /login");
+        "這個帳號的登入已失效：點一下額度條，在瀏覽器按授權",
+        "This account's sign-in has expired: click the bar, then approve in the browser");
 
     private static string TemporaryMessage(string detail) => L.T(
         $"暫時無法更新 Claude 登入（{detail}），稍後重試",

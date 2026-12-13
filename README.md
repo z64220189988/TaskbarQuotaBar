@@ -29,7 +29,7 @@ Settings and pet state are saved under `%APPDATA%\TaskbarQuotaBar`, so updating 
 
 Hover over the bar to see why.
 
-- **Claude Code**: each Claude account needs to be signed in to the Claude Code CLI once: open a terminal, run `claude`, then type `/login`. After that the bar follows whichever account Claude is using, including when you switch accounts in the Claude desktop app.
+- **Claude Code**: the bar shows the account Claude is using right now. The first time an account shows "--", click the bar and approve in the browser; after that the bar follows every account switch in the Claude desktop app on its own (accounts already signed in to the Claude Code CLI need no click).
 - **Antigravity**: make sure the Antigravity desktop app is running.
 
 The bar only shows the AIs found on this computer. Then double-click the tray icon or right-click → Refresh now.
