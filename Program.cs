@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
@@ -21,12 +21,17 @@ internal static class Program
 
         if (args.Any(a => a.Equals("--test-fetch", StringComparison.OrdinalIgnoreCase)))
         {
-            return RunFetchTest().GetAwaiter().GetResult();
+            return RunFetchTest(args).GetAwaiter().GetResult();
         }
 
         if (args.Any(a => a.Equals("--test-update", StringComparison.OrdinalIgnoreCase)))
         {
             return RunUpdateTest().GetAwaiter().GetResult();
+        }
+
+        if (args.Any(a => a.Equals("--test-layout", StringComparison.OrdinalIgnoreCase)))
+        {
+            return LayoutTest.Run();
         }
 
         using var mutex = new Mutex(true, "Local\\TaskbarQuotaBar_SingleInstance", out bool createdNew);
@@ -49,13 +54,17 @@ internal static class Program
         return res.Ok ? 0 : 1;
     }
 
-    private static async Task<int> RunFetchTest()
+    private static async Task<int> RunFetchTest(string[] args)
     {
+        // --account <uuid> pretends Claude switched to that account
+        int ai = Array.FindIndex(args, a => a.Equals("--account", StringComparison.OrdinalIgnoreCase));
+        if (ai >= 0 && ai + 1 < args.Length) ClaudeAuth.OverrideAccountUuid = args[ai + 1];
+
         var fetcher = new QuotaFetcher();
         var claude = await fetcher.FetchClaudeAsync();
         var ag = await fetcher.FetchAntigravityAsync();
 
-        Console.WriteLine($"CLAUDE: ok={claude.Ok} 5h={claude.FiveHourPercent?.ToString("0.0") ?? "null"}% 7d={claude.SevenDayPercent?.ToString("0.0") ?? "null"}% err={claude.Error}");
+        Console.WriteLine($"CLAUDE: ok={claude.Ok} account={claude.AccountId ?? "null"} email={claude.Email ?? "null"} needsLogin={claude.NeedsLogin} 5h={claude.FiveHourPercent?.ToString("0.0") ?? "null"}% 7d={claude.SevenDayPercent?.ToString("0.0") ?? "null"}% err={claude.Error}");
         Console.WriteLine($"ANTIGRAVITY: ok={ag.Ok} email={ag.Email} 5h={ag.FiveHourPercent?.ToString("0.0") ?? "null"}% 7d={ag.SevenDayPercent?.ToString("0.0") ?? "null"}% 3p5h={ag.ExtraFiveHourPercent?.ToString("0.0") ?? "null"}% 3p7d={ag.ExtraSevenDayPercent?.ToString("0.0") ?? "null"}% err={ag.Error}");
         return (claude.Ok && ag.Ok) ? 0 : 1;
     }
@@ -71,6 +80,8 @@ internal sealed class ProviderQuota
     public double? ExtraFiveHourPercent { get; set; }
     public double? ExtraSevenDayPercent { get; set; }
     public string? Email { get; set; }
+    public string? AccountId { get; set; }
+    public bool NeedsLogin { get; set; }
     public string? Error { get; set; }
     public bool IsRateLimited { get; set; }
     public int? RetryAfterSeconds { get; set; }
@@ -80,21 +91,28 @@ internal sealed class ProviderQuota
 
 internal sealed class AppSettings
 {
-    public int ScreenIndex { get; set; } = -1;     // -1 = auto secondary
-    public int OffsetX { get; set; } = 122;        // right next to Windows 11 weather widget
+    public int ScreenIndex { get; set; } = -1;     // -1 = main screen
+    public int OffsetX { get; set; } = -1;         // along a horizontal taskbar, 100%-scale px; -1 = free spot picked automatically
+    public int OffsetY { get; set; } = -1;         // along a side taskbar, 100%-scale px; -1 = automatic
+    public bool OffsetsLogical { get; set; }       // false = offsets saved by 1.0.4 or older, in screen pixels
     public bool AutoStart { get; set; } = true;
     public bool ShowRemaining { get; set; } = false;
     public bool VerticalPerProvider { get; set; } = true;
     public bool ShowCat { get; set; } = true;
     public int PetScreenIndex { get; set; } = -1;  // independent screen for pet bar
-    public int PetOffsetX { get; set; } = 374;     // default beside quota bar, freely draggable
+    public int PetOffsetX { get; set; } = -1;      // -1 = beside the quota bar
     public List<PetConfig>? Pets { get; set; }
     // Legacy single-cat fields kept for seamless migration
     public int CatCoat { get; set; } = 0;
     public double CatHunger { get; set; } = 85.0;
     public double CatMood { get; set; } = 85.0;
 
+    // true when loaded from an existing settings file (an upgrade), false on a first run
+    [System.Web.Script.Serialization.ScriptIgnore]
+    public bool FromFile { get; private set; }
+
     private static string SettingsPath =>
+
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarQuotaBar", "settings.json");
 
     public static AppSettings Load()
@@ -104,7 +122,12 @@ internal sealed class AppSettings
             if (File.Exists(SettingsPath))
             {
                 var json = File.ReadAllText(SettingsPath);
-                return JsonEx.Deserialize<AppSettings>(json) ?? new AppSettings();
+                var loaded = JsonEx.Deserialize<AppSettings>(json);
+                if (loaded is not null)
+                {
+                    loaded.FromFile = true;
+                    return loaded;
+                }
             }
         }
         catch { }
@@ -145,25 +168,28 @@ internal sealed class QuotaFetcher
 
     public async Task<ProviderQuota> FetchClaudeAsync()
     {
+        ClaudeAccount? account = null;
         try
         {
-            // Desktop-app sessions don't renew ~/.claude/.credentials.json, so renew it ourselves when expired
-            var (token, refreshError) = await GetClaudeAccessTokenAsync(forceRefresh: false);
-            if (string.IsNullOrWhiteSpace(token))
+            // Always fetch for the account Claude is using right now, never for an older login
+            var tok = await ClaudeAuth.GetAccessTokenAsync(_http, forceRefresh: false);
+            account = tok.Account;
+            if (string.IsNullOrWhiteSpace(tok.Token))
             {
-                return new ProviderQuota { Ok = false, Error = refreshError ?? "找不到 Claude Code 登入憑證" };
+                return new ProviderQuota { Ok = false, NeedsLogin = tok.NeedsLogin, IsRateLimited = tok.RateLimited, AccountId = account?.Uuid, Email = account?.Email, Error = tok.Error ?? ClaudeAuth.NotLoggedInMessage(account?.Email) };
             }
 
-            var (resp, body) = await SendClaudeUsageAsync(token!);
+            var (resp, body) = await SendClaudeUsageAsync(tok.Token!);
             if (resp.StatusCode == HttpStatusCode.Unauthorized)
             {
                 resp.Dispose();
-                (token, refreshError) = await GetClaudeAccessTokenAsync(forceRefresh: true);
-                if (string.IsNullOrWhiteSpace(token))
+                tok = await ClaudeAuth.GetAccessTokenAsync(_http, forceRefresh: true);
+                account = tok.Account ?? account;
+                if (string.IsNullOrWhiteSpace(tok.Token))
                 {
-                    return new ProviderQuota { Ok = false, Error = refreshError ?? "Claude 登入已失效" };
+                    return new ProviderQuota { Ok = false, NeedsLogin = tok.NeedsLogin, IsRateLimited = tok.RateLimited, AccountId = account?.Uuid, Email = account?.Email, Error = tok.Error ?? ClaudeAuth.NotLoggedInMessage(account?.Email) };
                 }
-                (resp, body) = await SendClaudeUsageAsync(token!);
+                (resp, body) = await SendClaudeUsageAsync(tok.Token!);
             }
 
             using var _ = resp;
@@ -179,19 +205,21 @@ internal sealed class QuotaFetcher
                 return new ProviderQuota
                 {
                     Ok = false,
+                    AccountId = account?.Uuid,
+                    Email = account?.Email,
                     IsRateLimited = status == 429,
                     RetryAfterSeconds = retrySec,
-                    Error = status == 429 ? "暫時限流 (HTTP 429)" : $"HTTP {status}"
+                    Error = status == 429 ? L.T("暫時限流 (HTTP 429)", "Rate limited (HTTP 429)") : $"HTTP {status}"
                 };
             }
 
             var root = JsonEx.ParseObject(body);
             if (root is null)
             {
-                return new ProviderQuota { Ok = false, Error = "回傳格式異常" };
+                return new ProviderQuota { Ok = false, AccountId = account?.Uuid, Email = account?.Email, Error = L.T("回傳格式異常", "Unexpected response") };
             }
 
-            var q = new ProviderQuota { Ok = true, FetchedAt = DateTimeOffset.Now };
+            var q = new ProviderQuota { Ok = true, FetchedAt = DateTimeOffset.Now, AccountId = account?.Uuid, Email = account?.Email };
             var fh = JsonEx.GetObject(root, "five_hour");
             if (fh is not null)
             {
@@ -208,7 +236,7 @@ internal sealed class QuotaFetcher
         }
         catch (Exception ex)
         {
-            return new ProviderQuota { Ok = false, Error = ex.Message };
+            return new ProviderQuota { Ok = false, AccountId = account?.Uuid, Email = account?.Email, Error = ex.Message };
         }
     }
 
@@ -217,119 +245,10 @@ internal sealed class QuotaFetcher
         using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
-        req.Headers.UserAgent.ParseAdd("TaskbarQuotaBar/1.0");
+        req.Headers.UserAgent.ParseAdd($"TaskbarQuotaBar/{AppUpdater.CurrentVersion}");
         var resp = await _http.SendAsync(req);
         var body = await resp.Content.ReadAsStringAsync();
         return (resp, body);
-    }
-
-    // Same OAuth client and token endpoint Claude Code itself uses to renew its login
-    private const string ClaudeOAuthClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-    private const string ClaudeOAuthTokenUrl = "https://platform.claude.com/v1/oauth/token";
-    private static readonly SemaphoreSlim s_claudeRefreshLock = new(1, 1);
-
-    private static string ClaudeCredentialsPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", ".credentials.json");
-
-    private sealed class ClaudeCredentials
-    {
-        public string? AccessToken { get; set; }
-        public string? RefreshToken { get; set; }
-        public DateTimeOffset? ExpiresAt { get; set; }
-        public bool IsExpiringSoon => ExpiresAt is DateTimeOffset e && e <= DateTimeOffset.Now.AddMinutes(2);
-    }
-
-    private static ClaudeCredentials? ReadClaudeCredentials()
-    {
-        if (!File.Exists(ClaudeCredentialsPath)) return null;
-        var root = JsonEx.ParseObject(File.ReadAllText(ClaudeCredentialsPath));
-        var oauth = JsonEx.GetObject(root, "claudeAiOauth");
-        if (oauth is null) return null;
-
-        DateTimeOffset? expiresAt = null;
-        if (oauth.TryGetValue("expiresAt", out var raw) && raw is not null)
-        {
-            try { expiresAt = DateTimeOffset.FromUnixTimeMilliseconds(Convert.ToInt64(raw, CultureInfo.InvariantCulture)); } catch { }
-        }
-        return new ClaudeCredentials
-        {
-            AccessToken = JsonEx.GetString(oauth, "accessToken"),
-            RefreshToken = JsonEx.GetString(oauth, "refreshToken"),
-            ExpiresAt = expiresAt
-        };
-    }
-
-    private async Task<(string? Token, string? Error)> GetClaudeAccessTokenAsync(bool forceRefresh)
-    {
-        var creds = ReadClaudeCredentials();
-        if (creds is null || string.IsNullOrWhiteSpace(creds.AccessToken)) return (null, null);
-        if (!forceRefresh && !creds.IsExpiringSoon) return (creds.AccessToken, null);
-
-        await s_claudeRefreshLock.WaitAsync();
-        try
-        {
-            // Claude Code may have renewed it in the meantime; re-read before spending the refresh token
-            var latest = ReadClaudeCredentials() ?? creds;
-            if (latest.AccessToken != creds.AccessToken && !latest.IsExpiringSoon) return (latest.AccessToken, null);
-            if (string.IsNullOrWhiteSpace(latest.RefreshToken)) return (null, "Claude 登入已過期，開一次 Claude Code 就會恢復");
-
-            var payload = JsonEx.Serialize(new Dictionary<string, object>
-            {
-                ["grant_type"] = "refresh_token",
-                ["refresh_token"] = latest.RefreshToken!,
-                ["client_id"] = ClaudeOAuthClientId
-            });
-            using var req = new HttpRequestMessage(HttpMethod.Post, ClaudeOAuthTokenUrl)
-            {
-                Content = new StringContent(payload, Encoding.UTF8, "application/json")
-            };
-            req.Headers.UserAgent.ParseAdd("TaskbarQuotaBar/1.0");
-            using var resp = await _http.SendAsync(req);
-            var body = await resp.Content.ReadAsStringAsync();
-            if (!resp.IsSuccessStatusCode)
-            {
-                // Another process may have rotated the refresh token just now
-                var again = ReadClaudeCredentials();
-                if (again is not null && again.RefreshToken != latest.RefreshToken && !again.IsExpiringSoon)
-                    return (again.AccessToken, null);
-                return (null, (int)resp.StatusCode == 429
-                    ? "Claude 登入更新被限流，稍後重試"
-                    : "Claude 登入已過期，開一次 Claude Code 就會恢復");
-            }
-
-            var json = JsonEx.ParseObject(body);
-            var newAccess = JsonEx.GetString(json, "access_token");
-            if (string.IsNullOrWhiteSpace(newAccess)) return (null, "Claude 登入更新回傳格式異常");
-            var newRefresh = JsonEx.GetString(json, "refresh_token");
-            var expiresIn = JsonEx.GetDouble(json, "expires_in") ?? 3600;
-
-            SaveClaudeCredentials(newAccess!, newRefresh, DateTimeOffset.Now.AddSeconds(expiresIn));
-            return (newAccess, null);
-        }
-        catch (Exception ex)
-        {
-            return (null, $"Claude 登入更新失敗：{ex.Message}");
-        }
-        finally
-        {
-            s_claudeRefreshLock.Release();
-        }
-    }
-
-    private static void SaveClaudeCredentials(string accessToken, string? refreshToken, DateTimeOffset expiresAt)
-    {
-        // Rewrite only the token fields and keep everything else Claude Code stores in the file
-        var root = JsonEx.ParseObject(File.ReadAllText(ClaudeCredentialsPath)) ?? new Dictionary<string, object>();
-        var oauth = JsonEx.GetObject(root, "claudeAiOauth") ?? new Dictionary<string, object>();
-        oauth["accessToken"] = accessToken;
-        if (!string.IsNullOrWhiteSpace(refreshToken)) oauth["refreshToken"] = refreshToken!;
-        oauth["expiresAt"] = expiresAt.ToUnixTimeMilliseconds();
-        root["claudeAiOauth"] = oauth;
-
-        var tmp = ClaudeCredentialsPath + ".tmp";
-        File.WriteAllText(tmp, JsonEx.Serialize(root), new UTF8Encoding(false));
-        File.Copy(tmp, ClaudeCredentialsPath, overwrite: true);
-        File.Delete(tmp);
     }
 
     public async Task<ProviderQuota> FetchAntigravityAsync()
@@ -339,7 +258,7 @@ internal sealed class QuotaFetcher
             var hubFiles = FindAntigravityHubFiles();
             if (hubFiles.Count == 0)
             {
-                return new ProviderQuota { Ok = false, Error = "未偵測到 Antigravity 桌面服務" };
+                return new ProviderQuota { Ok = false, Error = L.T("Antigravity 沒有開", "Antigravity is not running") };
             }
 
             foreach (var file in hubFiles)
@@ -369,7 +288,7 @@ internal sealed class QuotaFetcher
                 }
             }
 
-            return new ProviderQuota { Ok = false, Error = "Antigravity 服務未回應" };
+            return new ProviderQuota { Ok = false, Error = L.T("Antigravity 沒有回應", "Antigravity is not responding") };
         }
         catch (Exception ex)
         {
@@ -466,17 +385,23 @@ internal sealed class QuotaFetcher
         }
     }
 
+    // Test mode only: pretend Antigravity is not installed
+    public static bool PretendNoAntigravity { get; set; }
+
+    private static string[] AntigravityDaemonDirs => PretendNoAntigravity ? new string[0] : new[]
+    {
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity", "daemon"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Antigravity", "daemon"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Antigravity", "daemon")
+    };
+
+    // Antigravity has run on this computer at least once (its daemon folder stays after it closes)
+    public static bool AntigravityLooksInstalled => AntigravityDaemonDirs.Any(Directory.Exists);
+
     private static List<string> FindAntigravityHubFiles()
     {
-        var dirs = new[]
-        {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity", "daemon"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Antigravity", "daemon"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Antigravity", "daemon")
-        };
-
         var files = new List<FileInfo>();
-        foreach (var d in dirs)
+        foreach (var d in AntigravityDaemonDirs)
         {
             if (!Directory.Exists(d)) continue;
             try
@@ -623,12 +548,14 @@ internal sealed class QuotaBarForm : Form
     private Point _dragStartMouse;
     private Point _dragStartFormLoc;
     private bool _isFetching;
-    private bool _hiddenForFullscreen;
+    private bool _hidden;
+    private TaskbarInfo? _tb;
 
     public QuotaBarForm()
     {
         _settings = AppSettings.Load();
-        _claude = LoadClaudeCache() ?? new ProviderQuota();
+        MigrateOldOffsets();
+        _claude = LoadClaudeCache(ClaudeAuth.ReadCurrentAccount()) ?? new ProviderQuota();
         ClearPassedWindows(_claude);
         ApplyAutoStart(_settings.AutoStart);
 
@@ -638,8 +565,8 @@ internal sealed class QuotaBarForm : Form
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         DoubleBuffered = true;
-        Width = GetQuotaWidth(false);
-        Height = 40;
+        _tb = TaskbarLocator.Find(_settings.ScreenIndex);
+        Size = PhysicalSize(_tb);
         BackColor = Color.FromArgb(28, 28, 28);
         Cursor = Cursors.Hand;
 
@@ -654,7 +581,7 @@ internal sealed class QuotaBarForm : Form
         _petBar = new PetBarForm(_settings, () =>
         {
             if (_showPetMenuItem is not null) _showPetMenuItem.Checked = _settings.ShowCat;
-        });
+        }, () => (_hidden || !IsHandleCreated ? Rectangle.Empty : Bounds, _tb?.Screen.DeviceName));
 
         _menuHost = new Form
         {
@@ -699,10 +626,21 @@ internal sealed class QuotaBarForm : Form
         MouseMove += OnBarMouseMove;
         MouseUp += OnBarMouseUp;
         SystemEvents.DisplaySettingsChanged += (_, _) => BeginInvoke((Action)AttachAndPosition);
+        // Windows reported different free space on the taskbar (icons opened or closed): re-pick spots
+        TaskbarLocator.GapsChanged += () =>
+        {
+            if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)(() => { if (!_dragging) AttachAndPosition(); }));
+        };
+        WatchClaudeLogin();
         SystemEvents.UserPreferenceChanged += (_, _) => BeginInvoke((Action)RenderLayered);
 
         _pollTimer = new System.Windows.Forms.Timer { Interval = 60_000 };
-        _pollTimer.Tick += (_, _) => _ = RefreshQuotasAsync();
+        _pollTimer.Tick += (_, _) =>
+        {
+            _ = RefreshQuotasAsync();
+            // Both automatic and dragged spots are checked again as app icons come and go
+            if (!_hidden && !_dragging) AttachAndPosition();
+        };
         _pollTimer.Start();
 
         _attachTimer = new System.Windows.Forms.Timer { Interval = 450 };
@@ -716,7 +654,55 @@ internal sealed class QuotaBarForm : Form
             RenderLayered();
             _ = RefreshQuotasAsync();
             _ = StartupCheckUpdateAsync();
+            ShowFailedUpdateNotice();
         };
+    }
+
+    // Settings from 1.0.4 and older: "-1" meant the first non-main screen, and positions were screen pixels.
+    // Turn both into what 1.0.5 means, once, so an upgrade leaves everything where it was.
+    private void MigrateOldOffsets()
+    {
+        if (_settings.OffsetsLogical) return;
+        if (_settings.FromFile)
+        {
+            var screens = TaskbarLocator.AllScreens();
+            int oldAuto = Math.Max(0, Array.FindIndex(screens, s => !s.Primary));
+            if (_settings.ScreenIndex < 0) _settings.ScreenIndex = oldAuto;
+            if (_settings.PetScreenIndex < 0) _settings.PetScreenIndex = oldAuto;
+            if (_settings.OffsetX >= 0)
+                _settings.OffsetX = (int)Math.Round(_settings.OffsetX / TaskbarLocator.Find(_settings.ScreenIndex).Scale);
+            if (_settings.PetOffsetX >= 0)
+                _settings.PetOffsetX = (int)Math.Round(_settings.PetOffsetX / TaskbarLocator.Find(_settings.PetScreenIndex).Scale);
+        }
+        _settings.OffsetsLogical = true;
+        _settings.Save();
+    }
+
+    private FileSystemWatcher? _loginWatcher;
+
+    // Each time the CLI signs in, keep a copy of that account's login right away
+    // (signing in to several accounts in a row would otherwise only keep the last one)
+    private void WatchClaudeLogin()
+    {
+        try
+        {
+            var dir = ClaudePaths.ConfigDir;
+            if (!Directory.Exists(dir)) return;
+            _loginWatcher = new FileSystemWatcher(dir, ".credentials.json") { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size };
+            FileSystemEventHandler onChange = (_, _) => Task.Delay(500).ContinueWith(_ => ClaudeAuth.RememberFileLogin());
+            _loginWatcher.Changed += onChange;
+            _loginWatcher.Created += onChange;
+            _loginWatcher.Renamed += (_, _) => Task.Delay(500).ContinueWith(_ => ClaudeAuth.RememberFileLogin());
+            _loginWatcher.EnableRaisingEvents = true;
+        }
+        catch { }
+    }
+
+    private void ShowFailedUpdateNotice()
+    {
+        var reason = AppUpdater.TakeFailedUpdateReason();
+        if (reason is null) return;
+        _trayIcon.ShowBalloonTip(10000, L.T("更新失敗", "Update failed"), reason, ToolTipIcon.Warning);
     }
 
     protected override CreateParams CreateParams
@@ -751,7 +737,10 @@ internal sealed class QuotaBarForm : Form
         {
             var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarQuotaBar");
             Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "diag.log"), $"[{DateTime.Now:HH:mm:ss}] {msg}\r\n");
+            var path = Path.Combine(dir, "diag.log");
+            // Start over once it grows past 256 KB so it never piles up
+            if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024) File.Delete(path);
+            File.AppendAllText(path, $"[{DateTime.Now:HH:mm:ss}] {msg}\r\n");
         }
         catch { }
     }
@@ -760,9 +749,9 @@ internal sealed class QuotaBarForm : Form
     {
         var menu = new ContextMenuStrip();
 
-        menu.Items.Add("立即重新整理", null, (_, _) => _ = RefreshQuotasAsync(forceClaude: true));
+        menu.Items.Add(L.T("立即重新整理", "Refresh now"), null, (_, _) => _ = RefreshQuotasAsync(forceClaude: true));
 
-        var remainingItem = new ToolStripMenuItem("顯示剩餘 %（否則顯示已用 %）")
+        var remainingItem = new ToolStripMenuItem(L.T("顯示剩餘 %（否則顯示已用 %）", "Show remaining % (otherwise used %)"))
         {
             CheckOnClick = true,
             Checked = _settings.ShowRemaining
@@ -776,7 +765,7 @@ internal sealed class QuotaBarForm : Form
         };
         menu.Items.Add(remainingItem);
 
-        var layoutItem = new ToolStripMenuItem("同 AI 上下排（取消為左右排）")
+        var layoutItem = new ToolStripMenuItem(L.T("同 AI 上下排（取消為左右排）", "Stack each AI vertically (off = side by side)"))
         {
             CheckOnClick = true,
             Checked = _settings.VerticalPerProvider
@@ -789,7 +778,7 @@ internal sealed class QuotaBarForm : Form
         };
         menu.Items.Add(layoutItem);
 
-        _showPetMenuItem = new ToolStripMenuItem("顯示動物區")
+        _showPetMenuItem = new ToolStripMenuItem(L.T("顯示動物區", "Show pets"))
         {
             CheckOnClick = true,
             Checked = _settings.ShowCat
@@ -801,16 +790,15 @@ internal sealed class QuotaBarForm : Form
         menu.Items.Add(_showPetMenuItem);
         menu.Items.Add(new ToolStripSeparator());
 
-        var screenMenu = new ToolStripMenuItem("切換螢幕");
+        var screenMenu = new ToolStripMenuItem(L.T("切換螢幕", "Move to screen"));
         screenMenu.DropDownOpening += (_, _) =>
         {
             screenMenu.DropDownItems.Clear();
-            var screens = Screen.AllScreens;
+            var screens = TaskbarLocator.AllScreens();
             for (int i = 0; i < screens.Length; i++)
             {
                 int idx = i;
-                var s = screens[i];
-                var label = s.Primary ? $"螢幕 {i + 1}（主螢幕）" : $"螢幕 {i + 1}（副螢幕）";
+                var label = ScreenLabel(screens, i);
                 var item = new ToolStripMenuItem(label)
                 {
                     Checked = GetTargetScreenIndex() == idx
@@ -827,7 +815,7 @@ internal sealed class QuotaBarForm : Form
         menu.Items.Add(screenMenu);
         menu.Items.Add(new ToolStripSeparator());
 
-        var autoStartItem = new ToolStripMenuItem("開機自動啟動")
+        var autoStartItem = new ToolStripMenuItem(L.T("開機自動啟動", "Start with Windows"))
         {
             CheckOnClick = true,
             Checked = _settings.AutoStart
@@ -841,12 +829,12 @@ internal sealed class QuotaBarForm : Form
         menu.Items.Add(autoStartItem);
         menu.Items.Add(new ToolStripSeparator());
 
-        _updateMenuItem = new ToolStripMenuItem($"檢查更新 (v{AppUpdater.CurrentVersion})");
+        _updateMenuItem = new ToolStripMenuItem(CheckUpdateLabel);
         _updateMenuItem.Click += (_, _) => _ = ManualCheckUpdateAsync();
         menu.Items.Add(_updateMenuItem);
         menu.Items.Add(new ToolStripSeparator());
 
-        menu.Items.Add("結束", null, (_, _) =>
+        menu.Items.Add(L.T("結束", "Exit"), null, (_, _) =>
         {
             _petBar.SavePetsState();
             _petBar.Close();
@@ -871,12 +859,16 @@ internal sealed class QuotaBarForm : Form
                 BeginInvoke((Action)(() =>
                 {
                     if (_updateMenuItem is not null)
-                        _updateMenuItem.Text = $"有新版 v{res.LatestVersion} 可更新！";
+                        _updateMenuItem.Text = NewVersionLabel(res.LatestVersion);
+                    // Say up front when this copy cannot be replaced, instead of offering a one-click update that will fail
+                    bool canUpdate = AppUpdater.CanUpdateInPlace();
                     _trayIcon.ShowBalloonTip(
                         8000,
-                        "TaskbarQuotaBar 有新版本",
-                        $"發現新版 v{res.LatestVersion}（目前 v{res.CurrentVersion}），點此或右鍵選單即可一鍵更新",
-                        ToolTipIcon.Info);
+                        L.T("TaskbarQuotaBar 有新版本", "TaskbarQuotaBar update available"),
+                        canUpdate
+                            ? L.T($"發現新版 v{res.LatestVersion}（目前 v{res.CurrentVersion}），點這裡或右鍵選單就能更新", $"Version {res.LatestVersion} is available (you have {res.CurrentVersion}). Click here or use the right-click menu to update.")
+                            : L.T($"發現新版 v{res.LatestVersion}。", $"Version {res.LatestVersion} is available. ") + AppUpdater.ReadOnlyFolderMessage,
+                        canUpdate ? ToolTipIcon.Info : ToolTipIcon.Warning);
                 }));
             }
         }
@@ -890,14 +882,14 @@ internal sealed class QuotaBarForm : Form
         try
         {
             if (_updateMenuItem is not null)
-                _updateMenuItem.Text = "正在檢查更新...";
+                _updateMenuItem.Text = L.T("正在檢查更新...", "Checking for updates...");
 
             var res = await AppUpdater.CheckLatestAsync();
             if (!res.Ok)
             {
                 if (_updateMenuItem is not null)
-                    _updateMenuItem.Text = $"檢查更新 (v{AppUpdater.CurrentVersion})";
-                MessageBox.Show($"檢查更新失敗：{res.Error}", "TaskbarQuotaBar", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    _updateMenuItem.Text = CheckUpdateLabel;
+                MessageBox.Show(L.T($"檢查更新失敗：{res.Error}", $"Could not check for updates: {res.Error}"), "TaskbarQuotaBar", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -905,14 +897,14 @@ internal sealed class QuotaBarForm : Form
             {
                 _pendingUpdate = null;
                 if (_updateMenuItem is not null)
-                    _updateMenuItem.Text = $"檢查更新 (v{AppUpdater.CurrentVersion})";
-                MessageBox.Show($"目前已是最新版本 (v{res.CurrentVersion})。", "TaskbarQuotaBar", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    _updateMenuItem.Text = CheckUpdateLabel;
+                MessageBox.Show(L.T($"目前已是最新版本 (v{res.CurrentVersion})。", $"You have the latest version ({res.CurrentVersion})."), "TaskbarQuotaBar", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
             _pendingUpdate = res;
             if (_updateMenuItem is not null)
-                _updateMenuItem.Text = $"有新版 v{res.LatestVersion} 可更新！";
+                _updateMenuItem.Text = NewVersionLabel(res.LatestVersion);
             await PromptAndApplyUpdateAsync(res);
         }
         finally
@@ -923,26 +915,33 @@ internal sealed class QuotaBarForm : Form
 
     private async Task PromptAndApplyUpdateAsync(UpdateCheckResult info)
     {
-        var msg = $"發現新版本 v{info.LatestVersion}（目前 v{info.CurrentVersion}）。\n\n要立即下載並更新重開嗎？（原本的設定與寵物資料都會保留）";
+        if (!AppUpdater.CanUpdateInPlace())
+        {
+            MessageBox.Show(AppUpdater.ReadOnlyFolderMessage + "\n" + Path.GetDirectoryName(NativeDpi.GetCurrentExePath()), "TaskbarQuotaBar", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var msg = L.T($"發現新版本 v{info.LatestVersion}（目前 v{info.CurrentVersion}）。\n\n要立即下載並更新重開嗎？（原本的設定與寵物資料都會保留）",
+            $"Version {info.LatestVersion} is available (you have {info.CurrentVersion}).\n\nDownload, update and restart now? (Your settings and pets are kept.)");
         if (!string.IsNullOrWhiteSpace(info.ReleaseNotes))
         {
             var notes = info.ReleaseNotes!.Trim();
             if (notes.Length > 260) notes = notes.Substring(0, 260) + "...";
-            msg += $"\n\n更新內容：\n{notes}";
+            msg += L.T($"\n\n更新內容：\n{notes}", $"\n\nWhat's new:\n{notes}");
         }
 
-        var ans = MessageBox.Show(msg, "TaskbarQuotaBar 更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        var ans = MessageBox.Show(msg, L.T("TaskbarQuotaBar 更新", "Update TaskbarQuotaBar"), MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (ans != DialogResult.Yes) return;
 
         if (_updateMenuItem is not null)
-            _updateMenuItem.Text = "正在下載更新...";
+            _updateMenuItem.Text = L.T("正在下載更新...", "Downloading update...");
 
         var (ok, err) = await AppUpdater.DownloadAndLaunchRelayAsync(info);
         if (!ok)
         {
             if (_updateMenuItem is not null)
-                _updateMenuItem.Text = $"有新版 v{info.LatestVersion} 可更新！";
-            MessageBox.Show($"更新失敗：{err}", "TaskbarQuotaBar", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _updateMenuItem.Text = NewVersionLabel(info.LatestVersion);
+            MessageBox.Show(L.T($"更新失敗：{err}", $"Update failed: {err}"), "TaskbarQuotaBar", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
@@ -952,97 +951,153 @@ internal sealed class QuotaBarForm : Form
         Application.Exit();
     }
 
+    private string CheckUpdateLabel => L.T($"檢查更新 (v{AppUpdater.CurrentVersion})", $"Check for updates (v{AppUpdater.CurrentVersion})");
+
+    private static string NewVersionLabel(string? v) => L.T($"有新版 v{v} 可更新！", $"Update to v{v} available!");
+
+    internal static string ScreenLabel(ScreenSlot[] screens, int i) => screens[i].Primary
+        ? L.T($"螢幕 {i + 1}（主螢幕）", $"Screen {i + 1} (main)")
+        : L.T($"螢幕 {i + 1}（副螢幕）", $"Screen {i + 1}");
+
+    // The screen the strip is actually on (the chosen one, or the main screen when the chosen one has no taskbar)
     private int GetTargetScreenIndex()
     {
-        var screens = Screen.AllScreens;
-        if (_settings.ScreenIndex >= 0 && _settings.ScreenIndex < screens.Length)
-        {
-            return _settings.ScreenIndex;
-        }
-        for (int i = 0; i < screens.Length; i++)
-        {
-            if (!screens[i].Primary) return i;
-        }
-        return 0;
+        var screens = TaskbarLocator.AllScreens();
+        var on = (_tb ?? TaskbarLocator.Find(_settings.ScreenIndex)).Screen.DeviceName;
+        int idx = Array.FindIndex(screens, s => s.DeviceName == on);
+        return idx >= 0 ? idx : 0;
     }
 
-    private IntPtr FindTargetTaskbar(Screen screen)
+    // Which AIs get a slot: the ones this computer has; both when it has neither
+    private List<(ProviderQuota Q, bool IsClaude)> VisibleProviders()
     {
-        if (screen.Primary)
-        {
-            return FindWindow("Shell_TrayWnd", null);
-        }
-        var secondary = FindWindow("Shell_SecondaryTrayWnd", null);
-        if (secondary != IntPtr.Zero) return secondary;
-        return FindWindow("Shell_TrayWnd", null);
+        bool claude = ClaudePaths.LooksInstalled || _claude.Ok;
+        bool ag = QuotaFetcher.AntigravityLooksInstalled || _antigravity.Ok;
+        if (!claude && !ag) claude = ag = true;
+        var list = new List<(ProviderQuota, bool)>();
+        if (claude) list.Add((_claude, true));
+        if (ag) list.Add((_antigravity, false));
+        return list;
     }
 
-    private void AttachAndPosition()
+    // Size at 100% scale; side taskbars get a narrow stacked version, crowded taskbars a version without bars
+    private Size LogicalSize(TaskbarInfo tb)
+    {
+        int n = VisibleProviders().Count;
+        if (!tb.Horizontal) return new Size(CompactWidth, n * CompactBlockHeight + (n - 1) * CompactGap);
+        if (_narrow) return new Size(n * NarrowColW + (n - 1) * NarrowGap, 40);
+        bool expanded = _badge;
+        if (_settings.VerticalPerProvider)
+        {
+            int colW = expanded ? 142 : 116;
+            return new Size(n == 1 ? colW + 4 : (expanded ? 294 : 242), 40);
+        }
+        return new Size(expanded ? 276 : 224, 40);
+    }
+
+    private const int CompactWidth = 56;
+    private const int CompactBlockHeight = 46;
+    private const int CompactGap = 6;
+    private const int NarrowColW = 54;
+    private const int NarrowGap = 8;
+
+    // Which form the strip takes right now: chosen in AttachAndPosition so it never covers icons or the clock
+    private bool _narrow;
+    private bool _badge;
+    private bool _wantBadge;
+    private int _autoQuota = -1;
+
+    private Size PhysicalSize(TaskbarInfo tb)
+    {
+        var s = LogicalSize(tb);
+        return new Size((int)Math.Ceiling(s.Width * tb.Scale), (int)Math.Ceiling(s.Height * tb.Scale));
+    }
+
+    // render: redraw afterwards, since the chosen form (full, without countdown, without bars) may have changed
+    private void AttachAndPosition() => AttachAndPosition(render: true);
+
+    private void AttachAndPosition(bool render)
     {
         if (!IsHandleCreated || IsDisposed) return;
-        var screens = Screen.AllScreens;
-        if (screens.Length == 0) return;
+        var tb = TaskbarLocator.Find(_settings.ScreenIndex);
+        _tb = tb;
 
-        var screen = screens[GetTargetScreenIndex()];
-        var taskbarHwnd = FindTargetTaskbar(screen);
-
-        int tbLeft, tbTop, tbWidth, tbHeight;
-        if (taskbarHwnd != IntPtr.Zero && IsWindow(taskbarHwnd) && GetWindowRect(taskbarHwnd, out var rect))
+        if (tb.Hwnd != IntPtr.Zero && _attachedTaskbar != tb.Hwnd)
         {
-            tbLeft = rect.Left;
-            tbTop = rect.Top;
-            tbWidth = Math.Max(Width, rect.Right - rect.Left);
-            tbHeight = rect.Bottom - rect.Top;
-            if (tbHeight < 30 || tbHeight > 120) tbHeight = 48;
-            if (_attachedTaskbar != taskbarHwnd)
+            SetWindowLongPtr(Handle, GWLP_HWNDPARENT, tb.Hwnd);
+            _attachedTaskbar = tb.Hwnd;
+        }
+
+        int offset = tb.Horizontal ? _settings.OffsetX : _settings.OffsetY;
+        var petPx = _petBar.AutoPlacedSizeOn(tb);
+        int roomForPets = petPx.Width > 0 ? petPx.Width + (int)(10 * tb.Scale) : 0;
+
+        // Full strip first; if that would cover icons or the clock here, drop the reset countdown, then the bars
+        _wantBadge = NeedsResetBadge();
+        Size size = default;
+        Point pos = default;
+        bool placed = false;
+        // The spot the user dragged to first; if no form fits anywhere near it (e.g. scaling changed), the automatic spot
+        foreach (int spot in offset < 0 ? new[] { -1 } : new[] { offset, -1 })
+        {
+            foreach (var (narrow, badge) in new[] { (false, _wantBadge), (false, false), (true, false) }.Distinct())
             {
-                SetWindowLongPtr(Handle, GWLP_HWNDPARENT, taskbarHwnd);
-                _attachedTaskbar = taskbarHwnd;
+                _narrow = narrow;
+                _badge = badge;
+                size = PhysicalSize(tb);
+                int auto = TaskbarLocator.AutoQuotaOffset(tb, size, roomForPets, _autoQuota);
+                pos = TaskbarLocator.Place(tb, size, spot, auto);
+                // A spot the user dragged to may sit a little over an icon: slide it into the nearest free stretch
+                if (TaskbarLocator.NudgeIntoFree(tb, pos, size) is Point free) { pos = free; placed = true; break; }
             }
+            if (placed) break;
         }
-        else
-        {
-            tbLeft = screen.Bounds.Left;
-            tbWidth = screen.Bounds.Width;
-            tbHeight = screen.Bounds.Height - screen.WorkingArea.Height;
-            if (tbHeight < 30 || tbHeight > 100) tbHeight = 48;
-            tbTop = screen.Bounds.Bottom - tbHeight;
-        }
+        // Not even the narrow strip fits anywhere free: cover the weather button rather than Start or the icons
+        if (!placed && TaskbarLocator.LeastCovering(tb, pos, size) is Point over) pos = over;
+        _autoQuota = offset < 0 ? TaskbarLocator.OffsetFrom(tb, pos, size) : -1;
+        // While hidden (fullscreen app, taskbar tucked away) only move it; it is shown again when that ends
+        SetWindowPos(Handle, HWND_TOPMOST, pos.X, pos.Y, size.Width, size.Height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | (_hidden ? 0u : SWP_SHOWWINDOW));
+        WriteDiag($"quota screen={tb.Screen.DeviceName} tb={tb.Rect} edge={tb.Edge} scale={tb.Scale:0.##} gaps={string.Join(";", TaskbarLocator.FreeGaps(tb) ?? new List<(int, int)>())} narrow={_narrow} badge={_badge} pos=({pos.X},{pos.Y}) size={size.Width}x{size.Height}");
 
-        int absX = tbLeft + MathEx.Clamp(_settings.OffsetX, 0, Math.Max(0, tbWidth - Width));
-        int absY = tbTop + Math.Max(0, (tbHeight - Height) / 2);
-
-        SetWindowPos(Handle, HWND_TOPMOST, absX, absY, Width, Height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-        WriteDiag($"TopMost screen={screen.DeviceName} tb=({tbLeft},{tbTop},{tbWidth}x{tbHeight}) absPos=({absX},{absY})");
+        // The pet strip's automatic spot depends on where this strip is
+        if (_petBar.IsHandleCreated) _petBar.PositionOnTaskbar();
+        if (render) RenderLayered();
     }
 
     private void EnsureAttached()
     {
         if (!IsHandleCreated || IsDisposed || _dragging) return;
-        var screens = Screen.AllScreens;
-        if (screens.Length > 0)
+        var tb = TaskbarLocator.Find(_settings.ScreenIndex);
+        bool hide = tb.HiddenNow
+            || FullscreenDetector.IsScreenFullscreen(tb.Screen.Bounds, tb.Hwnd, Handle, _petBar.IsHandleCreated ? _petBar.Handle : IntPtr.Zero);
+        if (hide)
         {
-            var screen = screens[GetTargetScreenIndex()];
-            bool fs = FullscreenDetector.IsScreenFullscreen(screen, Handle, _petBar.IsHandleCreated ? _petBar.Handle : IntPtr.Zero);
-            if (fs)
+            if (!_hidden)
             {
-                if (!_hiddenForFullscreen)
-                {
-                    _hiddenForFullscreen = true;
-                    _toolTip.Hide(this);
-                    ShowWindow(Handle, SW_HIDE);
-                }
-                return;
+                _hidden = true;
+                _toolTip.Hide(this);
+                ShowWindow(Handle, SW_HIDE);
             }
-            if (_hiddenForFullscreen)
-            {
-                _hiddenForFullscreen = false;
-                ShowWindow(Handle, SW_SHOWNOACTIVATE);
-                AttachAndPosition();
-                RenderLayered();
-                return;
-            }
+            return;
         }
+        if (_hidden)
+        {
+            _hidden = false;
+            ShowWindow(Handle, SW_SHOWNOACTIVATE);
+            AttachAndPosition();
+            RenderLayered();
+            return;
+        }
+        if (!tb.SameLayout(_tb))
+        {
+            // Taskbar moved, resized, changed scale or came back after being hidden
+            AttachAndPosition();
+            RenderLayered();
+            return;
+        }
+        // Keeps Windows' view of the icons fresh (read in the background every few seconds); a change re-picks spots
+        TaskbarLocator.FreeGaps(tb);
         SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
@@ -1086,51 +1141,44 @@ internal sealed class QuotaBarForm : Form
         if (!_dragMoved) return;
 
         GetWindowRect(Handle, out var curRect);
-        int curLeft = curRect.Left;
-        int curTop = curRect.Top;
-        var center = new Point(curLeft + Width / 2, curTop + Height / 2);
-        var screens = Screen.AllScreens;
-        var target = Screen.FromPoint(center);
-        int idx = Array.FindIndex(screens, s => s.DeviceName == target.DeviceName);
+        var center = new Point(curRect.Left + Width / 2, curRect.Top + Height / 2);
+        var screens = TaskbarLocator.AllScreens();
+        int idx = Array.FindIndex(screens, s => s.Bounds.Contains(center));
         if (idx >= 0) _settings.ScreenIndex = idx;
 
-        int tbLeft = target.Bounds.Left;
-        int tbWidth = target.Bounds.Width;
-        var tbHwnd = FindTargetTaskbar(target);
-        if (tbHwnd != IntPtr.Zero && IsWindow(tbHwnd) && GetWindowRect(tbHwnd, out var tbRect))
-        {
-            tbLeft = tbRect.Left;
-            tbWidth = Math.Max(Width, tbRect.Right - tbRect.Left);
-        }
-
-        _settings.OffsetX = MathEx.Clamp(curLeft - tbLeft, 0, Math.Max(0, tbWidth - Width));
+        var tb = TaskbarLocator.Find(_settings.ScreenIndex);
+        var size = PhysicalSize(tb);
+        int offset = TaskbarLocator.OffsetFrom(tb, new Point(curRect.Left, curRect.Top), size);
+        if (tb.Horizontal) _settings.OffsetX = offset; else _settings.OffsetY = offset;
         _settings.Save();
         AttachAndPosition();
     }
 
-    private int GetQuotaWidth(bool expanded)
-    {
-        if (_settings.VerticalPerProvider)
-            return expanded ? 294 : 242;
-        return expanded ? 276 : 224;
-    }
+    // One file of last numbers per account, so another account's numbers are never shown
+    private static string ClaudeCachePath(string accountId) =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarQuotaBar",
+            "claude-cache-" + new string(accountId.Where(c => char.IsLetterOrDigit(c) || c == '-').ToArray()) + ".json");
 
-    private static string ClaudeCachePath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarQuotaBar", "claude-cache.json");
-
-    private static ProviderQuota? LoadClaudeCache()
+    private static ProviderQuota? LoadClaudeCache(ClaudeAccount? current)
     {
         try
         {
-            if (!File.Exists(ClaudeCachePath)) return null;
-            var obj = JsonEx.ParseObject(File.ReadAllText(ClaudeCachePath));
+            // Unknown account: better to show nothing than numbers that may belong to someone else
+            if (current is null) return null;
+            var path = ClaudeCachePath(current.Uuid);
+            if (!File.Exists(path)) return null;
+            var obj = JsonEx.ParseObject(File.ReadAllText(path));
             if (obj is null) return null;
             var ok = obj.TryGetValue("Ok", out var okVal) && okVal is bool b && b;
             if (!ok) return null;
+            var accountId = JsonEx.GetString(obj, "AccountId");
+            if (accountId != current.Uuid) return null;
 
             return new ProviderQuota
             {
                 Ok = true,
+                AccountId = accountId,
+                Email = JsonEx.GetString(obj, "Email"),
                 FiveHourPercent = JsonEx.GetDouble(obj, "FiveHourPercent"),
                 FiveHourReset = JsonEx.GetDate(obj, "FiveHourReset"),
                 SevenDayPercent = JsonEx.GetDouble(obj, "SevenDayPercent"),
@@ -1147,17 +1195,21 @@ internal sealed class QuotaBarForm : Form
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(ClaudeCachePath)!);
+            if (string.IsNullOrWhiteSpace(q.AccountId)) return;
+            var path = ClaudeCachePath(q.AccountId!);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var obj = new Dictionary<string, object?>
             {
                 ["Ok"] = q.Ok,
+                ["AccountId"] = q.AccountId,
+                ["Email"] = q.Email,
                 ["FiveHourPercent"] = q.FiveHourPercent,
                 ["FiveHourReset"] = q.FiveHourReset?.ToString("O"),
                 ["SevenDayPercent"] = q.SevenDayPercent,
                 ["SevenDayReset"] = q.SevenDayReset?.ToString("O"),
                 ["FetchedAt"] = q.FetchedAt.ToString("O")
             };
-            File.WriteAllText(ClaudeCachePath, JsonEx.Serialize(obj));
+            File.WriteAllText(path, JsonEx.Serialize(obj));
         }
         catch { }
     }
@@ -1169,7 +1221,11 @@ internal sealed class QuotaBarForm : Form
         try
         {
             var now = DateTimeOffset.Now;
-            bool shouldPollClaude = forceClaude || now >= _nextClaudePoll;
+            ClaudeAuth.RememberFileLogin();
+            // Switching accounts in Claude takes effect on the next minute tick, no refresh click needed
+            var current = ClaudeAuth.ReadCurrentAccount();
+            bool accountChanged = current is not null && current.Uuid != _claude.AccountId;
+            bool shouldPollClaude = forceClaude || accountChanged || now >= _nextClaudePoll;
 
             Task<ProviderQuota>? claudeTask = shouldPollClaude ? _fetcher.FetchClaudeAsync() : null;
             var agTask = _fetcher.FetchAntigravityAsync();
@@ -1188,7 +1244,7 @@ internal sealed class QuotaBarForm : Form
                 }
                 else
                 {
-                    int waitSec = freshClaude.RetryAfterSeconds
+                    int waitSec = freshClaude.NeedsLogin ? 60 : freshClaude.RetryAfterSeconds
                         ?? (freshClaude.IsRateLimited ? _claudeBackoffMinutes * 60 : 180);
                     if (freshClaude.IsRateLimited)
                     {
@@ -1196,9 +1252,9 @@ internal sealed class QuotaBarForm : Form
                     }
                     _nextClaudePoll = DateTimeOffset.Now.AddSeconds(waitSec);
 
-                    if (_claude.Ok)
+                    // Old numbers may only stand in for the same account, and never when that account needs a login
+                    if (_claude.Ok && !freshClaude.NeedsLogin && _claude.AccountId == freshClaude.AccountId)
                     {
-                        // Keep last valid numbers instead of wiping the display to '--'
                         _claude.IsCachedFallback = true;
                         _claude.IsRateLimited = freshClaude.IsRateLimited;
                         _claude.Error = freshClaude.Error;
@@ -1218,6 +1274,12 @@ internal sealed class QuotaBarForm : Form
             if (freshAg.Ok || !_antigravity.Ok)
             {
                 _antigravity = freshAg;
+            }
+            else
+            {
+                // Antigravity closed: keep the last numbers but mark them as old
+                _antigravity.IsCachedFallback = true;
+                _antigravity.Error = freshAg.Error;
             }
 
             ClearPassedWindows(_claude);
@@ -1254,45 +1316,40 @@ internal sealed class QuotaBarForm : Form
 
     private string BuildQuotaTooltip()
     {
-        var mode = _settings.ShowRemaining ? "剩餘" : "已用";
         var sb = new StringBuilder();
-        sb.AppendLine($"【Claude Code】（顯示：{mode} %）");
-        if (_claude.Ok)
+        sb.AppendLine(_settings.ShowRemaining ? L.T("顯示：剩餘 %", "Showing: remaining %") : L.T("顯示：已用 %", "Showing: used %"));
+        int claudeRetryMins = Math.Max(1, (int)Math.Ceiling((_nextClaudePoll - DateTimeOffset.Now).TotalMinutes));
+
+        foreach (var (q, isClaude) in VisibleProviders())
         {
-            sb.AppendLine($"  5h: {FormatDisplayPct(_claude.FiveHourPercent)}  {FormatReset(_claude.FiveHourReset)}");
-            sb.AppendLine($"  7d: {FormatDisplayPct(_claude.SevenDayPercent)}  {FormatReset(_claude.SevenDayReset)}");
-            if (_claude.IsCachedFallback)
+            sb.AppendLine();
+            var name = isClaude ? "Claude Code" : "Antigravity";
+            var title = L.T($"【{name}】", $"[{name}] ");
+            sb.AppendLine(string.IsNullOrWhiteSpace(q.Email) ? title.TrimEnd() : title + q.Email);
+
+            if (q.Ok)
             {
-                var minsLeft = Math.Max(1, (int)Math.Ceiling((_nextClaudePoll - DateTimeOffset.Now).TotalMinutes));
-                var reason = _claude.IsRateLimited ? "限流退避中" : "暫時沿用紀錄";
-                sb.AppendLine($"  ({reason}，紀錄時間 {_claude.FetchedAt:HH:mm}，約 {minsLeft} 分後重試)");
+                var prefix = isClaude ? "" : "Gemini ";
+                sb.AppendLine($"  {prefix}5h: {FormatDisplayPct(q.FiveHourPercent)}  {FormatReset(q.FiveHourReset)}");
+                sb.AppendLine($"  {prefix}7d: {FormatDisplayPct(q.SevenDayPercent)}  {FormatReset(q.SevenDayReset)}");
+                if (!isClaude && (q.ExtraFiveHourPercent.HasValue || q.ExtraSevenDayPercent.HasValue))
+                    sb.AppendLine($"  Claude/GPT: 5h {FormatDisplayPct(q.ExtraFiveHourPercent)} / 7d {FormatDisplayPct(q.ExtraSevenDayPercent)}");
+                if (q.IsCachedFallback)
+                {
+                    var why = q.Error ?? L.T("暫時抓不到", "temporarily unavailable");
+                    if (isClaude) why += L.T($"，約 {claudeRetryMins} 分後重試", $", retrying in about {claudeRetryMins} min");
+                    sb.AppendLine(L.T($"  （沿用 {q.FetchedAt:HH:mm} 的紀錄：{why}）", $"  (Numbers from {q.FetchedAt:HH:mm}: {why})"));
+                }
+            }
+            else
+            {
+                var err = q.Error ?? L.T("未知錯誤", "unknown error");
+                if (isClaude && !q.NeedsLogin) err += L.T($"（約 {claudeRetryMins} 分後重試）", $" (retrying in about {claudeRetryMins} min)");
+                sb.AppendLine(q.NeedsLogin ? $"  {err}" : L.T($"  抓不到：{err}", $"  Not available: {err}"));
             }
         }
-        else
-        {
-            var minsLeft = Math.Max(1, (int)Math.Ceiling((_nextClaudePoll - DateTimeOffset.Now).TotalMinutes));
-            sb.AppendLine($"  抓取失敗: {_claude.Error ?? "未知錯誤"}（約 {minsLeft} 分後重試）");
-        }
 
-        sb.AppendLine();
-        sb.AppendLine(string.IsNullOrWhiteSpace(_antigravity.Email)
-            ? $"【Antigravity】（顯示：{mode} %）"
-            : $"【Antigravity】({_antigravity.Email})");
-        if (_antigravity.Ok)
-        {
-            sb.AppendLine($"  Gemini 5h: {FormatDisplayPct(_antigravity.FiveHourPercent)}  {FormatReset(_antigravity.FiveHourReset)}");
-            sb.AppendLine($"  Gemini 7d: {FormatDisplayPct(_antigravity.SevenDayPercent)}  {FormatReset(_antigravity.SevenDayReset)}");
-            if (_antigravity.ExtraFiveHourPercent.HasValue || _antigravity.ExtraSevenDayPercent.HasValue)
-            {
-                sb.AppendLine($"  Claude/GPT: 5h {FormatDisplayPct(_antigravity.ExtraFiveHourPercent)} / 7d {FormatDisplayPct(_antigravity.ExtraSevenDayPercent)}");
-            }
-        }
-        else
-        {
-            sb.AppendLine($"  抓取失敗: {_antigravity.Error ?? "未知錯誤"}");
-        }
-
-        sb.Append($"\n最後更新: {DateTime.Now:HH:mm:ss}（按住拖動、右鍵開選單）");
+        sb.Append(L.T($"\n最後更新：{DateTime.Now:HH:mm:ss}（按住拖動、右鍵開選單）", $"\nUpdated {DateTime.Now:HH:mm:ss} (drag to move, right-click for menu)"));
         return sb.ToString();
     }
 
@@ -1310,10 +1367,9 @@ internal sealed class QuotaBarForm : Form
 
     private bool NeedsResetBadge()
     {
-        return ShouldShowShortReset(_claude.FiveHourPercent, _claude.FiveHourReset)
-            || ShouldShowShortReset(_claude.SevenDayPercent, _claude.SevenDayReset)
-            || ShouldShowShortReset(_antigravity.FiveHourPercent, _antigravity.FiveHourReset)
-            || ShouldShowShortReset(_antigravity.SevenDayPercent, _antigravity.SevenDayReset);
+        return VisibleProviders().Any(p =>
+            ShouldShowShortReset(p.Q.FiveHourPercent, p.Q.FiveHourReset)
+            || ShouldShowShortReset(p.Q.SevenDayPercent, p.Q.SevenDayReset));
     }
 
     private static bool ShouldShowShortReset(double? usedPct, DateTimeOffset? reset)
@@ -1333,17 +1389,23 @@ internal sealed class QuotaBarForm : Form
     {
         if (!IsHandleCreated || IsDisposed) return;
 
-        bool expanded = NeedsResetBadge();
-        int targetWidth = GetQuotaWidth(expanded);
-        if (Width != targetWidth)
+        var tb = _tb ?? TaskbarLocator.Find(_settings.ScreenIndex);
+        var size = PhysicalSize(tb);
+        if (Size != size || NeedsResetBadge() != _wantBadge)
         {
-            Width = targetWidth;
-            AttachAndPosition();
+            AttachAndPosition(render: false);
+            tb = _tb ?? tb;
+            size = PhysicalSize(tb);
         }
-
+        var logical = LogicalSize(tb);
         bool isLight = IsLightTaskbar();
+        bool expanded = _badge;
+        var providers = VisibleProviders();
 
-        using var bmp = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
+        using var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+        // Text sizes are meant at 100%; the scale transform below is the only enlargement. Without this the
+        // bitmap takes the system scale at app start, and text grows twice (and stays wrong after scaling changes)
+        bmp.SetResolution(96, 96);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1353,31 +1415,55 @@ internal sealed class QuotaBarForm : Form
             // Alpha = 1/255: visually 100% transparent over taskbar, while still clickable/draggable
             g.Clear(Color.FromArgb(1, 0, 0, 0));
 
+            // Everything below is laid out at 100% and scaled to the taskbar's display scale
+            g.ScaleTransform(tb.Scale, tb.Scale);
+
             using var labelFont = new Font("Segoe UI", 8f, FontStyle.Regular);
             using var numFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
             using var resetFont = new Font("Segoe UI", 7.5f, FontStyle.Regular);
 
-            if (_settings.VerticalPerProvider)
+            if (!tb.Horizontal)
+            {
+                int y = 0;
+                foreach (var (q, isClaude) in providers)
+                {
+                    DrawCompactBlock(g, y, q, isClaude, labelFont, numFont, isLight);
+                    y += CompactBlockHeight + CompactGap;
+                }
+            }
+            else if (_narrow)
+            {
+                for (int i = 0; i < providers.Count; i++)
+                {
+                    var (q, isClaude) = providers[i];
+                    DrawNarrowColumn(g, i * (NarrowColW + NarrowGap), q, isClaude, numFont, isLight);
+                }
+            }
+            else if (_settings.VerticalPerProvider)
             {
                 int colW = expanded ? 142 : 116;
-                DrawProviderColumn(g, 0, _claude, isClaude: true, labelFont, numFont, resetFont, expanded, isLight);
-
-                int divX = colW + 4;
-                var divColor = isLight ? Color.FromArgb(50, 0, 0, 0) : Color.FromArgb(55, 255, 255, 255);
-                using (var divPen = new Pen(divColor, 1f))
+                for (int i = 0; i < providers.Count; i++)
                 {
-                    g.DrawLine(divPen, divX, 6, divX, Height - 6);
+                    var (q, isClaude) = providers[i];
+                    DrawProviderColumn(g, i == 0 ? 0 : colW + 10, q, isClaude, labelFont, numFont, resetFont, expanded, isLight);
+                    if (i == 0 && providers.Count > 1)
+                    {
+                        var divColor = isLight ? Color.FromArgb(50, 0, 0, 0) : Color.FromArgb(55, 255, 255, 255);
+                        using var divPen = new Pen(divColor, 1f);
+                        g.DrawLine(divPen, colW + 4, 6, colW + 4, logical.Height - 6);
+                    }
                 }
-
-                DrawProviderColumn(g, colW + 10, _antigravity, isClaude: false, labelFont, numFont, resetFont, expanded, isLight);
             }
             else
             {
-                DrawClaudeIcon(g, 13f, 11f, 5.2f);
-                DrawRow(g, 0, 2, 18, _claude, labelFont, numFont, resetFont, expanded, isLight);
-
-                DrawAntigravityIcon(g, 13f, 29f, 5.2f);
-                DrawRow(g, 0, 20, 18, _antigravity, labelFont, numFont, resetFont, expanded, isLight);
+                int[] tops = providers.Count == 1 ? new[] { 11 } : new[] { 2, 20 };
+                for (int i = 0; i < providers.Count; i++)
+                {
+                    var (q, isClaude) = providers[i];
+                    if (isClaude) DrawClaudeIcon(g, 13f, tops[i] + 9f, 5.2f);
+                    else DrawAntigravityIcon(g, 13f, tops[i] + 9f, 5.2f);
+                    DrawRow(g, 0, tops[i], 18, q, labelFont, numFont, resetFont, expanded, isLight);
+                }
             }
         }
 
@@ -1387,7 +1473,7 @@ internal sealed class QuotaBarForm : Form
         IntPtr oldBitmap = SelectObject(memDc, hBitmap);
         try
         {
-            var size = new SIZE { CX = Width, CY = Height };
+            var sz = new SIZE { CX = size.Width, CY = size.Height };
             var srcPt = new POINT { X = 0, Y = 0 };
             var blend = new BLENDFUNCTION
             {
@@ -1396,7 +1482,7 @@ internal sealed class QuotaBarForm : Form
                 SourceConstantAlpha = 255,
                 AlphaFormat = AC_SRC_ALPHA
             };
-            UpdateLayeredWindow(Handle, screenDc, IntPtr.Zero, ref size, memDc, ref srcPt, 0, ref blend, ULW_ALPHA);
+            UpdateLayeredWindow(Handle, screenDc, IntPtr.Zero, ref sz, memDc, ref srcPt, 0, ref blend, ULW_ALPHA);
         }
         finally
         {
@@ -1407,104 +1493,106 @@ internal sealed class QuotaBarForm : Form
         }
     }
 
-    private void DrawProviderColumn(
-        Graphics g,
-        int baseX,
-        ProviderQuota q,
-        bool isClaude,
-        Font labelFont,
-        Font numFont,
-        Font resetFont,
-        bool expanded,
-        bool isLight)
+    private static StringFormat NewFormat(StringAlignment align) => new()
+    {
+        Alignment = align,
+        LineAlignment = StringAlignment.Center,
+        // Never cut characters off: a clipped "100%" reads as "10"
+        FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.NoClip,
+        Trimming = StringTrimming.None
+    };
+
+    private static Color ErrorColor(bool isLight) => isLight ? Color.FromArgb(245, 200, 45, 45) : Color.FromArgb(245, 235, 115, 115);
+
+    private void DrawProviderColumn(Graphics g, int baseX, ProviderQuota q, bool isClaude,
+        Font labelFont, Font numFont, Font resetFont, bool expanded, bool isLight)
     {
         if (isClaude)
             DrawClaudeIcon(g, baseX + 11f, 20f, 6.2f);
         else
             DrawAntigravityIcon(g, baseX + 11f, 20f, 6.2f);
 
-        using var leftFmt = new StringFormat
-        {
-            Alignment = StringAlignment.Near,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        };
-        using var rightFmt = new StringFormat
-        {
-            Alignment = StringAlignment.Far,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        };
+        using var leftFmt = NewFormat(StringAlignment.Near);
+        using var rightFmt = NewFormat(StringAlignment.Far);
 
         int metricX = baseX + 22;
         if (!q.Ok)
         {
-            var errColor = isLight ? Color.FromArgb(245, 200, 45, 45) : Color.FromArgb(245, 235, 115, 115);
-            using var errBrush = new SolidBrush(errColor);
+            using var errBrush = new SolidBrush(ErrorColor(isLight));
             g.DrawString("5h  --", labelFont, errBrush, new RectangleF(metricX, 2, 88, 18), leftFmt);
             g.DrawString("7d  --", labelFont, errBrush, new RectangleF(metricX, 20, 88, 18), leftFmt);
             return;
         }
 
-        DrawMetric(g, metricX, 2, 18, "5h", q.FiveHourPercent, q.FiveHourReset, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
-        DrawMetric(g, metricX, 20, 18, "7d", q.SevenDayPercent, q.SevenDayReset, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
+        DrawMetric(g, metricX, 2, 18, "5h", q.FiveHourPercent, q.FiveHourReset, q.IsCachedFallback, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
+        DrawMetric(g, metricX, 20, 18, "7d", q.SevenDayPercent, q.SevenDayReset, q.IsCachedFallback, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
     }
 
-    private void DrawRow(
-        Graphics g,
-        int baseX,
-        int top,
-        int rowHeight,
-        ProviderQuota q,
-        Font labelFont,
-        Font numFont,
-        Font resetFont,
-        bool expanded,
-        bool isLight)
+    private void DrawRow(Graphics g, int baseX, int top, int rowHeight, ProviderQuota q,
+        Font labelFont, Font numFont, Font resetFont, bool expanded, bool isLight)
     {
-        using var leftFmt = new StringFormat
-        {
-            Alignment = StringAlignment.Near,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        };
-        using var rightFmt = new StringFormat
-        {
-            Alignment = StringAlignment.Far,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        };
+        using var leftFmt = NewFormat(StringAlignment.Near);
+        using var rightFmt = NewFormat(StringAlignment.Far);
 
         int secondX = baseX + (expanded ? 150 : 124);
 
         if (!q.Ok)
         {
-            var errColor = isLight ? Color.FromArgb(245, 200, 45, 45) : Color.FromArgb(245, 235, 115, 115);
-            using var errBrush = new SolidBrush(errColor);
+            using var errBrush = new SolidBrush(ErrorColor(isLight));
             g.DrawString("5h  --", labelFont, errBrush, new RectangleF(baseX + 24, top, 88, rowHeight), leftFmt);
             g.DrawString("7d  --", labelFont, errBrush, new RectangleF(secondX, top, 88, rowHeight), leftFmt);
             return;
         }
 
-        DrawMetric(g, baseX + 24, top, rowHeight, "5h", q.FiveHourPercent, q.FiveHourReset, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
-        DrawMetric(g, secondX, top, rowHeight, "7d", q.SevenDayPercent, q.SevenDayReset, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
+        DrawMetric(g, baseX + 24, top, rowHeight, "5h", q.FiveHourPercent, q.FiveHourReset, q.IsCachedFallback, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
+        DrawMetric(g, secondX, top, rowHeight, "7d", q.SevenDayPercent, q.SevenDayReset, q.IsCachedFallback, labelFont, numFont, resetFont, leftFmt, rightFmt, expanded, isLight);
     }
 
-    private void DrawMetric(
-        Graphics g,
-        int x,
-        int top,
-        int rowHeight,
-        string label,
-        double? usedPct,
-        DateTimeOffset? resetAt,
-        Font labelFont,
-        Font numFont,
-        Font resetFont,
-        StringFormat leftFmt,
-        StringFormat rightFmt,
-        bool expanded,
-        bool isLight)
+    // Version without bars for crowded taskbars: icon, then the 5h number on top and the 7d number below
+    // (same order as the full strip; the hover text names them)
+    private void DrawNarrowColumn(Graphics g, int x, ProviderQuota q, bool isClaude, Font numFont, bool isLight)
+    {
+        if (isClaude) DrawClaudeIcon(g, x + 7f, 20f, 5.2f);
+        else DrawAntigravityIcon(g, x + 7f, 20f, 5.2f);
+
+        // Starts right after the icon, so a short "--" stays next to its own icon
+        using var rightFmt = NewFormat(StringAlignment.Near);
+        var rows = new[] { q.FiveHourPercent, q.SevenDayPercent };
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int top = 2 + i * 18;
+            var pct = rows[i];
+            var color = !q.Ok ? ErrorColor(isLight) : q.IsCachedFallback ? GetTextColor(null, isLight) : GetTextColor(pct, isLight);
+            using var numBrush = new SolidBrush(color);
+            g.DrawString(q.Ok ? FormatDisplayPct(pct) : "--", numFont, numBrush, new RectangleF(x + 14, top, NarrowColW - 14, 18), rightFmt);
+        }
+    }
+
+    // Narrow stacked version for taskbars on the left or right edge: icon, then 5h and 7d lines
+    private void DrawCompactBlock(Graphics g, int y, ProviderQuota q, bool isClaude, Font labelFont, Font numFont, bool isLight)
+    {
+        if (isClaude) DrawClaudeIcon(g, CompactWidth / 2f, y + 7f, 5.2f);
+        else DrawAntigravityIcon(g, CompactWidth / 2f, y + 7f, 5.2f);
+
+        using var leftFmt = NewFormat(StringAlignment.Near);
+        using var rightFmt = NewFormat(StringAlignment.Far);
+        var labelColor = isLight ? Color.FromArgb(215, 75, 75, 75) : Color.FromArgb(200, 210, 210, 210);
+        using var labelBrush = new SolidBrush(labelColor);
+
+        var rows = new[] { ("5h", q.FiveHourPercent), ("7d", q.SevenDayPercent) };
+        for (int i = 0; i < rows.Length; i++)
+        {
+            var top = y + 14 + i * 16;
+            var (label, pct) = rows[i];
+            g.DrawString(label, labelFont, labelBrush, new RectangleF(3, top, 20, 16), leftFmt);
+            var color = !q.Ok ? ErrorColor(isLight) : q.IsCachedFallback ? GetTextColor(null, isLight) : GetTextColor(pct, isLight);
+            using var numBrush = new SolidBrush(color);
+            g.DrawString(q.Ok ? FormatDisplayPct(pct) : "--", numFont, numBrush, new RectangleF(16, top, CompactWidth - 18, 16), rightFmt);
+        }
+    }
+
+    private void DrawMetric(Graphics g, int x, int top, int rowHeight, string label, double? usedPct, DateTimeOffset? resetAt, bool stale,
+        Font labelFont, Font numFont, Font resetFont, StringFormat leftFmt, StringFormat rightFmt, bool expanded, bool isLight)
     {
         var labelColor = isLight ? Color.FromArgb(215, 75, 75, 75) : Color.FromArgb(200, 210, 210, 210);
         using (var labelBrush = new SolidBrush(labelColor))
@@ -1531,14 +1619,17 @@ internal sealed class QuotaBarForm : Form
             if (fillW > 0.8f)
             {
                 fillW = Math.Max(fillW, 3f);
-                using var fillBrush = new SolidBrush(GetBarColor(usedPct.Value));
+                // Old numbers kept from an earlier fetch are drawn faded
+                var barColor = GetBarColor(usedPct.Value);
+                if (stale) barColor = Color.FromArgb(110, barColor);
+                using var fillBrush = new SolidBrush(barColor);
                 using var fillPath = CreateRoundedRect(new RectangleF(barX, barY, Math.Min(fillW, barW), barH), 2.5f);
                 g.FillPath(fillBrush, fillPath);
             }
         }
 
         int numX = barX + barW + 2;
-        using var textBrush = new SolidBrush(GetTextColor(usedPct, isLight));
+        using var textBrush = new SolidBrush(stale ? GetTextColor(null, isLight) : GetTextColor(usedPct, isLight));
         var text = FormatDisplayPct(usedPct);
         g.DrawString(text, numFont, textBrush, new RectangleF(numX, top, 36, rowHeight), rightFmt);
 
@@ -1629,10 +1720,10 @@ internal sealed class QuotaBarForm : Form
     {
         if (reset is null) return "";
         var diff = reset.Value - DateTimeOffset.Now;
-        if (diff.TotalSeconds <= 0) return "(即將重置)";
-        if (diff.TotalDays >= 1) return $"({(int)diff.TotalDays}天{diff.Hours}小時後重置)";
-        if (diff.TotalHours >= 1) return $"({(int)diff.TotalHours}小時{diff.Minutes}分後重置)";
-        return $"({Math.Max(1, diff.Minutes)}分後重置)";
+        if (diff.TotalSeconds <= 0) return L.T("(即將重置)", "(resets now)");
+        if (diff.TotalDays >= 1) return L.T($"({(int)diff.TotalDays}天{diff.Hours}小時後重置)", $"(resets in {(int)diff.TotalDays}d {diff.Hours}h)");
+        if (diff.TotalHours >= 1) return L.T($"({(int)diff.TotalHours}小時{diff.Minutes}分後重置)", $"(resets in {(int)diff.TotalHours}h {diff.Minutes}m)");
+        return L.T($"({Math.Max(1, diff.Minutes)}分後重置)", $"(resets in {Math.Max(1, diff.Minutes)}m)");
     }
 
     private static void ApplyAutoStart(bool enable)

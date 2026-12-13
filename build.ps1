@@ -21,6 +21,12 @@ New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 $distExe = Join-Path $distDir "TaskbarQuotaBar.exe"
 Copy-Item $builtExe $distExe -Force
 
+# The version lives only in the project file; the built exe must carry it
+$projVersion = ([xml](Get-Content $proj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+$exeVersion = (Get-Item $distExe).VersionInfo.FileVersion
+if (-not $exeVersion.StartsWith("$projVersion")) { throw "Version mismatch: project $projVersion, exe $exeVersion" }
+if (git -C $PSScriptRoot tag --list "v$projVersion") { Write-Warning "Tag v$projVersion already exists: bump <Version> in the project file before releasing" }
+
 $hash = (Get-FileHash -Path $distExe -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -Path (Join-Path $distDir "TaskbarQuotaBar.exe.sha256") -Value "$hash  TaskbarQuotaBar.exe" -NoNewline
 

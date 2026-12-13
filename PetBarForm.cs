@@ -1,4 +1,4 @@
-using System.Drawing.Drawing2D;
+﻿using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
@@ -109,18 +109,24 @@ internal sealed class PetBarForm : Form
     private readonly ContextMenuStrip _petMenu = new();
     private readonly Form _menuHost;
 
+    // Where the quota strip is right now (screen pixels) and on which screen; empty when it is hidden
+    private readonly Func<(Rectangle QuotaBounds, string? QuotaScreen)> _quotaInfo;
+    private bool _noRoom;
+    private int _autoPet = -1;
     private IntPtr _ownerTaskbar = IntPtr.Zero;
+    private TaskbarInfo? _tb;
     private bool _dragging;
     private bool _dragMoved;
     private Point _dragStartMouse;
     private Point _dragStartFormLoc;
     private int _saveCountdown = 30;
-    private bool _hiddenForFullscreen;
+    private bool _hidden;
 
-    public PetBarForm(AppSettings settings, Action onVisibilityChanged)
+    public PetBarForm(AppSettings settings, Action onVisibilityChanged, Func<(Rectangle, string?)> quotaInfo)
     {
         _settings = settings;
         _onVisibilityChanged = onVisibilityChanged;
+        _quotaInfo = quotaInfo;
 
         AutoScaleMode = AutoScaleMode.None;
         TopMost = true;
@@ -128,11 +134,11 @@ internal sealed class PetBarForm : Form
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         DoubleBuffered = true;
-        Height = 40;
         Cursor = Cursors.Hand;
 
         LoadPetsFromSettings();
-        Width = CalcPlayfieldWidth();
+        _tb = TaskbarLocator.Find(_settings.PetScreenIndex);
+        Size = PhysicalSize(_tb);
 
         _menuHost = new Form
         {
@@ -208,7 +214,7 @@ internal sealed class PetBarForm : Form
     {
         _settings.ShowCat = show;
         _settings.Save();
-        _hiddenForFullscreen = false;
+        _hidden = false;
         if (show)
         {
             if (!Visible) Show();
@@ -267,12 +273,13 @@ internal sealed class PetBarForm : Form
         if (!Visible || _pets.Count == 0) return;
 
         var cur = Cursor.Position;
-        float fieldW = Width;
+        float scale = DisplayScale;
+        float fieldW = CalcPlayfieldWidth();
         var now = DateTimeOffset.Now;
 
         foreach (var pet in _pets)
         {
-            pet.UpdateGaze(cur.X - (Left + pet.X), cur.Y - (Top + Height / 2f));
+            pet.UpdateGaze((cur.X - Left) / scale - pet.X, (cur.Y - Top) / scale - PetHeight / 2f);
             pet.Tick(fieldW);
         }
 
@@ -320,7 +327,7 @@ internal sealed class PetBarForm : Form
         RenderLayered();
     }
 
-    private CatPet? FindNearestPet(int localX)
+    private CatPet? FindNearestPet(float localX)
     {
         if (_pets.Count == 0) return null;
         return _pets.OrderBy(p => MathEx.Abs(p.X - localX)).First();
@@ -356,7 +363,7 @@ internal sealed class PetBarForm : Form
     {
         if (e.Button == MouseButtons.Right)
         {
-            var targetPet = FindNearestPet(e.X);
+            var targetPet = FindNearestPet(ToLogical(e.X));
             if (targetPet is not null)
             {
                 BuildPetContextMenu(targetPet);
@@ -368,7 +375,7 @@ internal sealed class PetBarForm : Form
 
         if (e.Button == MouseButtons.Middle)
         {
-            var targetPet = FindNearestPet(e.X);
+            var targetPet = FindNearestPet(ToLogical(e.X));
             if (targetPet is not null)
             {
                 targetPet.PlayYarn();
@@ -383,7 +390,7 @@ internal sealed class PetBarForm : Form
 
         if (!_dragMoved)
         {
-            var targetPet = FindNearestPet(e.X);
+            var targetPet = FindNearestPet(ToLogical(e.X));
             if (targetPet is not null)
             {
                 targetPet.Pet();
@@ -394,24 +401,14 @@ internal sealed class PetBarForm : Form
         }
 
         GetWindowRect(Handle, out var curRect);
-        int curLeft = curRect.Left;
-        int curTop = curRect.Top;
-        var center = new Point(curLeft + Width / 2, curTop + Height / 2);
-        var screens = Screen.AllScreens;
-        var target = Screen.FromPoint(center);
-        int idx = Array.FindIndex(screens, s => s.DeviceName == target.DeviceName);
+        var center = new Point(curRect.Left + Width / 2, curRect.Top + Height / 2);
+        var screens = TaskbarLocator.AllScreens();
+        int idx = Array.FindIndex(screens, s => s.Bounds.Contains(center));
         if (idx >= 0) _settings.PetScreenIndex = idx;
 
-        int tbLeft = target.Bounds.Left;
-        int tbWidth = target.Bounds.Width;
-        var tbHwnd = FindTargetTaskbar(target);
-        if (tbHwnd != IntPtr.Zero && IsWindow(tbHwnd) && GetWindowRect(tbHwnd, out var tbRect))
-        {
-            tbLeft = tbRect.Left;
-            tbWidth = Math.Max(Width, tbRect.Right - tbRect.Left);
-        }
-
-        _settings.PetOffsetX = MathEx.Clamp(curLeft - tbLeft, 0, Math.Max(0, tbWidth - Width));
+        var tb = TaskbarLocator.Find(_settings.PetScreenIndex);
+        if (tb.Horizontal)
+            _settings.PetOffsetX = TaskbarLocator.OffsetFrom(tb, new Point(curRect.Left, curRect.Top), PhysicalSize(tb));
         _settings.Save();
         PositionOnTaskbar();
     }
@@ -419,7 +416,7 @@ internal sealed class PetBarForm : Form
     private void OnPetDoubleClick(object? sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
-        var targetPet = FindNearestPet(e.X);
+        var targetPet = FindNearestPet(ToLogical(e.X));
         if (targetPet is not null)
         {
             targetPet.FeedFish();
@@ -444,7 +441,7 @@ internal sealed class PetBarForm : Form
         _petMenu.Items.Add(new ToolStripSeparator());
 
         // Add another pet: 9 categories -> pick exact breed/color!
-        var addMenu = new ToolStripMenuItem($"➕ 新增寵物 ({_pets.Count}/{MaxPets})") { Enabled = _pets.Count < MaxPets };
+        var addMenu = new ToolStripMenuItem(L.T($"➕ 新增寵物 ({_pets.Count}/{MaxPets})", $"➕ Add a pet ({_pets.Count}/{MaxPets})")) { Enabled = _pets.Count < MaxPets };
         foreach (PetSpecies sp in Enum.GetValues(typeof(PetSpecies)))
         {
             var s = sp;
@@ -461,7 +458,7 @@ internal sealed class PetBarForm : Form
 
         // Unified variant/breed switcher for EVERY species (no more cat-only privilege!)
         var currentVariants = CatPet.GetVariants(pet.Species);
-        var variantMenu = new ToolStripMenuItem("🎨 換品種／花色");
+        var variantMenu = new ToolStripMenuItem(L.T("🎨 換品種／花色", "🎨 Change breed / color"));
         for (int vi = 0; vi < currentVariants.Length; vi++)
         {
             int vIdx = vi;
@@ -472,7 +469,7 @@ internal sealed class PetBarForm : Form
         _petMenu.Items.Add(variantMenu);
 
         // Switch current pet to another category + breed
-        var switchMenu = new ToolStripMenuItem("🔄 換成其他寵物");
+        var switchMenu = new ToolStripMenuItem(L.T("🔄 換成其他寵物", "🔄 Swap for another pet"));
         foreach (PetSpecies sp in Enum.GetValues(typeof(PetSpecies)))
         {
             var s = sp;
@@ -496,12 +493,12 @@ internal sealed class PetBarForm : Form
         _petMenu.Items.Add(switchMenu);
 
         // Screen switch for pet bar independently
-        var screenMenu = new ToolStripMenuItem("🖥️ 動物區切換螢幕");
-        var screens = Screen.AllScreens;
+        var screenMenu = new ToolStripMenuItem(L.T("🖥️ 動物區切換螢幕", "🖥️ Move pets to screen"));
+        var screens = TaskbarLocator.AllScreens();
         for (int i = 0; i < screens.Length; i++)
         {
             int idx = i;
-            var label = screens[i].Primary ? $"螢幕 {i + 1}（主螢幕）" : $"螢幕 {i + 1}（副螢幕）";
+            var label = QuotaBarForm.ScreenLabel(screens, i);
             var item = new ToolStripMenuItem(label) { Checked = GetTargetScreenIndex() == idx };
             item.Click += (_, _) =>
             {
@@ -515,11 +512,11 @@ internal sealed class PetBarForm : Form
 
         if (_pets.Count > 1)
         {
-            _petMenu.Items.Add("🗑️ 送走這隻", null, (_, _) => RemovePet(pet));
+            _petMenu.Items.Add(L.T("🗑️ 送走這隻", "🗑️ Remove this pet"), null, (_, _) => RemovePet(pet));
         }
 
         _petMenu.Items.Add(new ToolStripSeparator());
-        _petMenu.Items.Add("隱藏動物區", null, (_, _) =>
+        _petMenu.Items.Add(L.T("隱藏動物區", "Hide pets"), null, (_, _) =>
         {
             SetBarVisible(false);
             _onVisibilityChanged();
@@ -532,7 +529,6 @@ internal sealed class PetBarForm : Form
         var p = new CatPet();
         p.LoadFromConfig(new PetConfig { Species = (int)species, Coat = variant, Hunger = 85, Mood = 90 }, CalcPlayfieldWidth() - 28f);
         _pets.Add(p);
-        Width = CalcPlayfieldWidth();
         SavePetsState();
         PositionOnTaskbar();
         RenderLayered();
@@ -542,94 +538,119 @@ internal sealed class PetBarForm : Form
     {
         if (_pets.Count <= 1) return;
         _pets.Remove(pet);
-        Width = CalcPlayfieldWidth();
         SavePetsState();
         PositionOnTaskbar();
         RenderLayered();
     }
 
+    private const int PetHeight = 40;
+
+    private float DisplayScale => (_tb ?? TaskbarLocator.Find(_settings.PetScreenIndex)).Scale;
+
+    private float ToLogical(int px) => px / DisplayScale;
+
+    // Size of the pet strip when it is placed automatically on this taskbar, so the numbers leave room for it
+    public Size AutoPlacedSizeOn(TaskbarInfo tb) =>
+        _settings.ShowCat && _settings.PetOffsetX < 0 && tb.Horizontal
+        && TaskbarLocator.Find(_settings.PetScreenIndex).Screen.DeviceName == tb.Screen.DeviceName
+            ? PhysicalSize(tb) : Size.Empty;
+
+    private Size PhysicalSize(TaskbarInfo tb) =>
+        new((int)Math.Ceiling(CalcPlayfieldWidth() * tb.Scale), (int)Math.Ceiling(PetHeight * tb.Scale));
+
+    // The screen the pets are actually on (the chosen one, or the main screen when the chosen one has no taskbar)
     private int GetTargetScreenIndex()
     {
-        var screens = Screen.AllScreens;
-        if (_settings.PetScreenIndex >= 0 && _settings.PetScreenIndex < screens.Length)
-            return _settings.PetScreenIndex;
-        for (int i = 0; i < screens.Length; i++)
-            if (!screens[i].Primary) return i;
-        return 0;
-    }
-
-    private IntPtr FindTargetTaskbar(Screen screen)
-    {
-        if (screen.Primary) return FindWindow("Shell_TrayWnd", null);
-        var sec = FindWindow("Shell_SecondaryTrayWnd", null);
-        return sec != IntPtr.Zero ? sec : FindWindow("Shell_TrayWnd", null);
+        var screens = TaskbarLocator.AllScreens();
+        var on = (_tb ?? TaskbarLocator.Find(_settings.PetScreenIndex)).Screen.DeviceName;
+        int idx = Array.FindIndex(screens, s => s.DeviceName == on);
+        return idx >= 0 ? idx : 0;
     }
 
     public void PositionOnTaskbar()
     {
         if (!IsHandleCreated || IsDisposed) return;
-        var screens = Screen.AllScreens;
-        if (screens.Length == 0) return;
+        var tb = TaskbarLocator.Find(_settings.PetScreenIndex);
+        _tb = tb;
+        // Pets walk sideways; a taskbar on the left or right edge is too narrow for them
+        if (!tb.Horizontal || !_settings.ShowCat) return;
 
-        var screen = screens[GetTargetScreenIndex()];
-        var tbHwnd = FindTargetTaskbar(screen);
-
-        int tbLeft, tbTop, tbWidth, tbHeight;
-        if (tbHwnd != IntPtr.Zero && IsWindow(tbHwnd) && GetWindowRect(tbHwnd, out var rect))
+        var size = PhysicalSize(tb);
+        if (tb.Hwnd != IntPtr.Zero && _ownerTaskbar != tb.Hwnd)
         {
-            tbLeft = rect.Left;
-            tbTop = rect.Top;
-            tbWidth = Math.Max(Width, rect.Right - rect.Left);
-            tbHeight = rect.Bottom - rect.Top;
-            if (tbHeight < 30 || tbHeight > 120) tbHeight = 48;
-            if (_ownerTaskbar != tbHwnd)
+            SetWindowLongPtr(Handle, GWLP_HWNDPARENT, tb.Hwnd);
+            _ownerTaskbar = tb.Hwnd;
+        }
+
+        var (quotaBounds, quotaScreen) = _quotaInfo();
+        bool quotaHere = quotaScreen == tb.Screen.DeviceName && quotaBounds.Width > 0;
+        Rectangle? avoid = quotaHere ? quotaBounds : null;
+
+        // The spot the user dragged to, slid a little if it now sits on an icon or the numbers
+        Point pos = default;
+        bool placed = false;
+        if (_settings.PetOffsetX >= 0 &&
+            TaskbarLocator.NudgeIntoFree(tb, TaskbarLocator.Place(tb, size, _settings.PetOffsetX, 0), size, avoid: avoid) is Point mine)
+        {
+            pos = mine;
+            placed = true;
+        }
+
+        if (!placed)
+        {
+            // Right after the numbers when they are on this taskbar and that spot is free, else any free spot
+            int besideAfter = quotaHere ? (int)Math.Round((quotaBounds.Right - tb.Rect.Left) / tb.Scale) + 10 : -1;
+            var (offset, fits) = TaskbarLocator.AutoPetOffset(tb, size, besideAfter, _autoPet, avoid);
+            _noRoom = !fits;
+            if (_noRoom)
             {
-                SetWindowLongPtr(Handle, GWLP_HWNDPARENT, tbHwnd);
-                _ownerTaskbar = tbHwnd;
+                // No free place on this taskbar: hide rather than sit on top of app icons or the numbers
+                _hidden = true;
+                _animTimer.Stop();
+                ShowWindow(Handle, SW_HIDE);
+                return;
             }
+            pos = TaskbarLocator.Place(tb, size, -1, offset);
+            _autoPet = _settings.PetOffsetX < 0 ? TaskbarLocator.OffsetFrom(tb, pos, size) : -1;
         }
-        else
-        {
-            tbLeft = screen.Bounds.Left;
-            tbWidth = screen.Bounds.Width;
-            tbHeight = screen.Bounds.Height - screen.WorkingArea.Height;
-            if (tbHeight < 30 || tbHeight > 100) tbHeight = 48;
-            tbTop = screen.Bounds.Bottom - tbHeight;
-        }
-
-        int absX = tbLeft + MathEx.Clamp(_settings.PetOffsetX, 0, Math.Max(0, tbWidth - Width));
-        int absY = tbTop + Math.Max(0, (tbHeight - Height) / 2);
-
-        SetWindowPos(Handle, HWND_TOPMOST, absX, absY, Width, Height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        _noRoom = false;
+        // While hidden only move it; the next check shows it again once nothing (fullscreen, no room) is in the way
+        SetWindowPos(Handle, HWND_TOPMOST, pos.X, pos.Y, size.Width, size.Height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | (_hidden ? 0u : SWP_SHOWWINDOW));
+        RenderLayered();
     }
 
     private void EnsureTopMost()
     {
         if (!IsHandleCreated || IsDisposed || _dragging || !_settings.ShowCat) return;
-        var screens = Screen.AllScreens;
-        if (screens.Length > 0)
+        var tb = TaskbarLocator.Find(_settings.PetScreenIndex);
+        bool blocked = !tb.Horizontal || tb.HiddenNow || FullscreenDetector.IsScreenFullscreen(tb.Screen.Bounds, tb.Hwnd, Handle);
+        // Keeps Windows' view of the icons fresh; pets hidden for lack of room look again whether room opened up
+        TaskbarLocator.FreeGaps(tb);
+        if (!blocked && _noRoom) PositionOnTaskbar();
+        bool hide = blocked || _noRoom;
+        if (hide)
         {
-            var screen = screens[GetTargetScreenIndex()];
-            bool fs = FullscreenDetector.IsScreenFullscreen(screen, Handle);
-            if (fs)
+            if (!_hidden)
             {
-                if (!_hiddenForFullscreen)
-                {
-                    _hiddenForFullscreen = true;
-                    _animTimer.Stop();
-                    ShowWindow(Handle, SW_HIDE);
-                }
-                return;
+                _hidden = true;
+                _animTimer.Stop();
+                ShowWindow(Handle, SW_HIDE);
             }
-            if (_hiddenForFullscreen)
-            {
-                _hiddenForFullscreen = false;
-                ShowWindow(Handle, SW_SHOWNOACTIVATE);
-                PositionOnTaskbar();
-                _animTimer.Start();
-                RenderLayered();
-                return;
-            }
+            return;
+        }
+        if (_hidden)
+        {
+            _hidden = false;
+            ShowWindow(Handle, SW_SHOWNOACTIVATE);
+            PositionOnTaskbar();
+            _animTimer.Start();
+            return;
+        }
+        if (!tb.SameLayout(_tb))
+        {
+            PositionOnTaskbar();
+            return;
         }
         if (Visible)
             SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -649,19 +670,26 @@ internal sealed class PetBarForm : Form
     private void RenderLayered()
     {
         if (!Visible || !IsHandleCreated || IsDisposed) return;
+        // Not drawn while it has no place (side taskbar or no free room), so it never shows up somewhere odd
+        if (_noRoom || _tb is { Horizontal: false }) return;
 
+        var tb = _tb ?? TaskbarLocator.Find(_settings.PetScreenIndex);
+        var physical = PhysicalSize(tb);
         bool isLight = IsLightTaskbar();
-        using var bmp = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
+        using var bmp = new Bitmap(physical.Width, physical.Height, PixelFormat.Format32bppPArgb);
+        // Sizes are meant at 100% and scaled by the taskbar's scale only (see the quota strip's drawing)
+        bmp.SetResolution(96, 96);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.Clear(Color.FromArgb(1, 0, 0, 0));
+            g.ScaleTransform(tb.Scale, tb.Scale);
 
             foreach (var pet in _pets)
             {
-                pet.Draw(g, Height, isLight);
+                pet.Draw(g, PetHeight, isLight);
             }
         }
 
@@ -671,7 +699,7 @@ internal sealed class PetBarForm : Form
         IntPtr oldBitmap = SelectObject(memDc, hBitmap);
         try
         {
-            var size = new SIZE { CX = Width, CY = Height };
+            var size = new SIZE { CX = physical.Width, CY = physical.Height };
             var srcPt = new POINT { X = 0, Y = 0 };
             var blend = new BLENDFUNCTION
             {

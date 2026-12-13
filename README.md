@@ -20,17 +20,19 @@ Single executable (~128 KB) built on Windows 10/11's built-in .NET Framework 4.8
 ## 🚀 Getting Started
 
 1. Download `TaskbarQuotaBar.exe` (the `.sha256` file on the release page is only used by the built-in updater).
-2. Move it to a permanent folder and double-click to run. If Windows SmartScreen appears on first launch, click **More info → Run anyway**.
+2. Move it to a permanent folder you can write to (for example Documents, not Program Files, so updates can replace it) and double-click to run. If Windows SmartScreen appears on first launch, click **More info → Run anyway**.
 3. Right-click the quota bar or tray icon for display options, monitor selection, auto-start, and updates. Right-click a pet to interact or adopt more.
 
 Settings and pet state are saved under `%APPDATA%\TaskbarQuotaBar`, so updating won't reset anything.
 
 ## ❓ Quota Shows `--`
 
-- **Claude Code**: Make sure you're signed in locally (`~/.claude/.credentials.json` exists)
-- **Antigravity**: Make sure the Antigravity desktop app is running
+Hover over the bar to see why.
 
-Then double-click the tray icon or right-click → Refresh.
+- **Claude Code**: each Claude account needs to be signed in to the Claude Code CLI once: open a terminal, run `claude`, then type `/login`. After that the bar follows whichever account Claude is using, including when you switch accounts in the Claude desktop app.
+- **Antigravity**: make sure the Antigravity desktop app is running.
+
+The bar only shows the AIs found on this computer. Then double-click the tray icon or right-click → Refresh now.
 
 ## 🛠️ Build from Source
 

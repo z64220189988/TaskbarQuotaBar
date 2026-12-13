@@ -1,4 +1,4 @@
-using System.Drawing.Drawing2D;
+﻿using System.Drawing.Drawing2D;
 
 namespace TaskbarQuotaBar;
 
@@ -361,16 +361,16 @@ internal sealed class CatPet
 
     public static string GetSpeciesName(PetSpecies s) => s switch
     {
-        PetSpecies.Cat => "貓咪",
-        PetSpecies.Dog => "柴犬",
-        PetSpecies.Fish => "金魚",
-        PetSpecies.Bird => "文鳥",
-        PetSpecies.Turtle => "烏龜",
-        PetSpecies.Frog => "青蛙",
-        PetSpecies.Pig => "小豬",
-        PetSpecies.Duck => "小鴨",
-        PetSpecies.Plant => "小盆栽",
-        _ => "寵物"
+        PetSpecies.Cat => L.T("貓咪", "Cat"),
+        PetSpecies.Dog => L.T("柴犬", "Dog"),
+        PetSpecies.Fish => L.T("金魚", "Fish"),
+        PetSpecies.Bird => L.T("文鳥", "Bird"),
+        PetSpecies.Turtle => L.T("烏龜", "Turtle"),
+        PetSpecies.Frog => L.T("青蛙", "Frog"),
+        PetSpecies.Pig => L.T("小豬", "Pig"),
+        PetSpecies.Duck => L.T("小鴨", "Duck"),
+        PetSpecies.Plant => L.T("小盆栽", "Plant"),
+        _ => L.T("寵物", "Pet")
     };
 
     public static string GetSpeciesEmoji(PetSpecies s) => s switch
@@ -387,40 +387,68 @@ internal sealed class CatPet
         _ => "🐾"
     };
 
-    public (string feed1, string feed2, string play1, string play2, string extra) GetActionLabels() => Species switch
-    {
-        PetSpecies.Dog => ("🦴 餵骨頭 (+38%)", "🥩 餵肉乾 (+70%)", "🎾 丟網球", "🐾 玩拉扯", "💛 翻肚肚撒嬌"),
-        PetSpecies.Fish => ("🫧 灑魚飼料 (+38%)", "🦐 餵豐年蝦 (+70%)", "🫧 吐泡泡玩", "✨ 輕敲逗魚", "💛 開心轉圈"),
-        PetSpecies.Bird => ("🌾 餵小米 (+38%)", "🍎 餵水果丁 (+70%)", "🎵 聽牠唱歌", "🪶 拍拍翅膀", "💛 蓬毛撒嬌"),
-        PetSpecies.Turtle => ("🥬 餵青菜葉 (+38%)", "🍓 餵草莓 (+70%)", "☀️ 曬太陽", "🐢 探頭玩", "🛡️ 縮殼躲起來"),
-        PetSpecies.Frog => ("🦟 餵小飛蟲 (+38%)", "🫐 餵藍莓 (+70%)", "🐸 跳來跳去", "💬 呱呱叫", "💛 開心打滾"),
-        PetSpecies.Pig => ("🍎 餵蘋果 (+38%)", "🥕 餵紅蘿蔔 (+70%)", "🌀 快樂跑跑", "🐽 揉揉豬鼻", "💛 翻肚打滾"),
-        PetSpecies.Duck => ("🍞 餵麵包屑 (+38%)", "🌽 餵玉米粒 (+70%)", "💦 拍翅玩水", "🎵 呱呱叫", "💛 搖屁股撒嬌"),
-        PetSpecies.Plant => ("💧 澆水 (+38%)", "🧪 施肥開花 (+70%)", "☀️ 曬太陽", "✨ 擦亮葉子", "🌸 搖擺開花"),
-        _ => ("🐟 餵小魚乾 (+38%)", "🥫 餵高級罐頭 (+70%)", "🧶 丟毛線球", "🪶 玩逗貓棒", "🐾 翻肚肚撒嬌")
-    };
+    public (string feed1, string feed2, string play1, string play2, string extra) GetActionLabels() => L.Zh
+        ? Species switch
+        {
+            PetSpecies.Dog => ("🦴 餵骨頭 (+38%)", "🥩 餵肉乾 (+70%)", "🎾 丟網球", "🐾 玩拉扯", "💛 翻肚肚撒嬌"),
+            PetSpecies.Fish => ("🫧 灑魚飼料 (+38%)", "🦐 餵豐年蝦 (+70%)", "🫧 吐泡泡玩", "✨ 輕敲逗魚", "💛 開心轉圈"),
+            PetSpecies.Bird => ("🌾 餵小米 (+38%)", "🍎 餵水果丁 (+70%)", "🎵 聽牠唱歌", "🪶 拍拍翅膀", "💛 蓬毛撒嬌"),
+            PetSpecies.Turtle => ("🥬 餵青菜葉 (+38%)", "🍓 餵草莓 (+70%)", "☀️ 曬太陽", "🐢 探頭玩", "🛡️ 縮殼躲起來"),
+            PetSpecies.Frog => ("🦟 餵小飛蟲 (+38%)", "🫐 餵藍莓 (+70%)", "🐸 跳來跳去", "💬 呱呱叫", "💛 開心打滾"),
+            PetSpecies.Pig => ("🍎 餵蘋果 (+38%)", "🥕 餵紅蘿蔔 (+70%)", "🌀 快樂跑跑", "🐽 揉揉豬鼻", "💛 翻肚打滾"),
+            PetSpecies.Duck => ("🍞 餵麵包屑 (+38%)", "🌽 餵玉米粒 (+70%)", "💦 拍翅玩水", "🎵 呱呱叫", "💛 搖屁股撒嬌"),
+            PetSpecies.Plant => ("💧 澆水 (+38%)", "🧪 施肥開花 (+70%)", "☀️ 曬太陽", "✨ 擦亮葉子", "🌸 搖擺開花"),
+            _ => ("🐟 餵小魚乾 (+38%)", "🥫 餵高級罐頭 (+70%)", "🧶 丟毛線球", "🪶 玩逗貓棒", "🐾 翻肚肚撒嬌")
+        }
+        : Species switch
+        {
+            PetSpecies.Dog => ("🦴 Give a bone (+38%)", "🥩 Give jerky (+70%)", "🎾 Throw the ball", "🐾 Tug of war", "💛 Belly rub"),
+            PetSpecies.Fish => ("🫧 Sprinkle flakes (+38%)", "🦐 Feed brine shrimp (+70%)", "🫧 Blow bubbles", "✨ Tap the glass", "💛 Happy spin"),
+            PetSpecies.Bird => ("🌾 Feed millet (+38%)", "🍎 Feed fruit (+70%)", "🎵 Listen to it sing", "🪶 Flap wings", "💛 Fluff up"),
+            PetSpecies.Turtle => ("🥬 Feed greens (+38%)", "🍓 Feed a strawberry (+70%)", "☀️ Sunbathe", "🐢 Peek out", "🛡️ Hide in shell"),
+            PetSpecies.Frog => ("🦟 Feed a fly (+38%)", "🫐 Feed a blueberry (+70%)", "🐸 Hop around", "💬 Croak", "💛 Happy roll"),
+            PetSpecies.Pig => ("🍎 Feed an apple (+38%)", "🥕 Feed a carrot (+70%)", "🌀 Run around", "🐽 Rub the snout", "💛 Belly roll"),
+            PetSpecies.Duck => ("🍞 Feed crumbs (+38%)", "🌽 Feed corn (+70%)", "💦 Splash", "🎵 Quack", "💛 Waggle"),
+            PetSpecies.Plant => ("💧 Water (+38%)", "🧪 Fertilize (+70%)", "☀️ Sunbathe", "✨ Polish leaves", "🌸 Sway and bloom"),
+            _ => ("🐟 Feed dried fish (+38%)", "🥫 Feed premium can (+70%)", "🧶 Throw yarn", "🪶 Feather wand", "🐾 Belly rub")
+        };
 
-    public static string[] GetVariants(PetSpecies s) => s switch
-    {
-        PetSpecies.Cat => new[] { "橘貓", "白貓", "黑貓", "三花貓", "波斯貓（白毛藍眼）" },
-        PetSpecies.Dog => new[] { "赤柴", "柯基", "黃金獵犬", "哈士奇" },
-        PetSpecies.Fish => new[] { "橘金魚", "小丑魚", "藍倒吊", "紅白錦鯉" },
-        PetSpecies.Bird => new[] { "玄鳳鸚鵡", "白文鳥", "藍虎皮", "小企鵝" },
-        PetSpecies.Turtle => new[] { "翠綠龜", "紅耳龜", "黃金陸龜", "櫻花龜" },
-        PetSpecies.Frog => new[] { "綠樹蛙", "藍箭毒蛙", "奶油角蛙", "櫻花蛙" },
-        PetSpecies.Pig => new[] { "粉紅豬", "黑毛豬", "黑白花豬", "招財金豬" },
-        PetSpecies.Duck => new[] { "黃色小鴨", "白柯爾鴨", "綠頭鴨", "粉紅鴨" },
-        PetSpecies.Plant => new[] { "粉紅花盆栽", "向日葵", "開花仙人掌", "圓多肉" },
-        _ => new[] { "預設" }
-    };
+    public static string[] GetVariants(PetSpecies s) => L.Zh
+        ? s switch
+        {
+            PetSpecies.Cat => new[] { "橘貓", "白貓", "黑貓", "三花貓", "波斯貓（白毛藍眼）" },
+            PetSpecies.Dog => new[] { "赤柴", "柯基", "黃金獵犬", "哈士奇" },
+            PetSpecies.Fish => new[] { "橘金魚", "小丑魚", "藍倒吊", "紅白錦鯉" },
+            PetSpecies.Bird => new[] { "玄鳳鸚鵡", "白文鳥", "藍虎皮", "小企鵝" },
+            PetSpecies.Turtle => new[] { "翠綠龜", "紅耳龜", "黃金陸龜", "櫻花龜" },
+            PetSpecies.Frog => new[] { "綠樹蛙", "藍箭毒蛙", "奶油角蛙", "櫻花蛙" },
+            PetSpecies.Pig => new[] { "粉紅豬", "黑毛豬", "黑白花豬", "招財金豬" },
+            PetSpecies.Duck => new[] { "黃色小鴨", "白柯爾鴨", "綠頭鴨", "粉紅鴨" },
+            PetSpecies.Plant => new[] { "粉紅花盆栽", "向日葵", "開花仙人掌", "圓多肉" },
+            _ => new[] { "預設" }
+        }
+        : s switch
+        {
+            PetSpecies.Cat => new[] { "Orange cat", "White cat", "Black cat", "Calico", "Persian (white, blue eyes)" },
+            PetSpecies.Dog => new[] { "Red Shiba", "Corgi", "Golden retriever", "Husky" },
+            PetSpecies.Fish => new[] { "Orange goldfish", "Clownfish", "Blue tang", "Koi" },
+            PetSpecies.Bird => new[] { "Cockatiel", "White Java sparrow", "Blue budgie", "Little penguin" },
+            PetSpecies.Turtle => new[] { "Green turtle", "Red-eared slider", "Golden tortoise", "Pink turtle" },
+            PetSpecies.Frog => new[] { "Green tree frog", "Blue poison dart frog", "Cream horned frog", "Pink frog" },
+            PetSpecies.Pig => new[] { "Pink pig", "Black pig", "Spotted pig", "Lucky gold pig" },
+            PetSpecies.Duck => new[] { "Yellow duckling", "White call duck", "Mallard", "Pink duck" },
+            PetSpecies.Plant => new[] { "Pink flower pot", "Sunflower", "Flowering cactus", "Round succulent" },
+            _ => new[] { "Default" }
+        };
 
     public string GetCompactHeader()
     {
         var variants = GetVariants(Species);
         string name = (Variant >= 0 && Variant < variants.Length) ? variants[Variant] : GetSpeciesName(Species);
-        string stat1 = Species == PetSpecies.Plant ? "水分" : "飽食";
-        string stat2 = Species == PetSpecies.Plant ? "活力" : "心情";
-        return $"{GetSpeciesEmoji(Species)} {name}｜{stat1} {Math.Round(Hunger):0}%｜{stat2} {Math.Round(Mood):0}%";
+        string stat1 = Species == PetSpecies.Plant ? L.T("水分", "Water") : L.T("飽食", "Fed");
+        string stat2 = Species == PetSpecies.Plant ? L.T("活力", "Vigor") : L.T("心情", "Mood");
+        var sep = L.T("｜", " | ");
+        return $"{GetSpeciesEmoji(Species)} {name}{sep}{stat1} {Math.Round(Hunger):0}%{sep}{stat2} {Math.Round(Mood):0}%";
     }
 
     public void Draw(Graphics g, int height, bool isLightTaskbar)

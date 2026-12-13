@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using System.Text;
 
 namespace TaskbarQuotaBar;
@@ -54,15 +54,17 @@ internal static class FullscreenDetector
         "TaskListThumbnailWnd"
     };
 
-    public static bool IsScreenFullscreen(Screen screen, IntPtr selfHwnd, IntPtr otherSelfHwnd = default)
+    // taskbarHwnd: the taskbar on that screen. Windows are listed top to bottom, so reaching the taskbar first
+    // means it is still drawn above everything covering the screen and nothing is really fullscreen.
+    public static bool IsScreenFullscreen(Rectangle bounds, IntPtr taskbarHwnd, IntPtr selfHwnd, IntPtr otherSelfHwnd = default)
     {
-        var bounds = screen.Bounds;
         bool covered = false;
         var sb = new StringBuilder(128);
 
         EnumWindows((hWnd, _) =>
         {
             if (hWnd == selfHwnd || hWnd == otherSelfHwnd) return true;
+            if (taskbarHwnd != IntPtr.Zero && hWnd == taskbarHwnd) return false;
             if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
 
             // 跳過被 DWM 隱藏（其他虛擬桌面或休眠 UWP）的視窗

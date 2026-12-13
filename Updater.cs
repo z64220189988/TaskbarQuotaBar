@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -19,7 +19,8 @@ internal sealed class UpdateCheckResult
 
 internal static class AppUpdater
 {
-    public const string CurrentVersion = "1.0.2";
+    // Read from the exe itself, so it can never disagree with the released file
+    public static readonly string CurrentVersion = ReadOwnVersion();
     public const string RepoOwner = "z64220189988";
     public const string RepoName = "TaskbarQuotaBar";
     private const string AssetExeName = "TaskbarQuotaBar.exe";
@@ -47,7 +48,7 @@ internal static class AppUpdater
                 return new UpdateCheckResult
                 {
                     Ok = false,
-                    Error = code == 404 ? "尚未發佈任何版本" : $"GitHub 回應錯誤 (HTTP {code})"
+                    Error = code == 404 ? L.T("尚未發佈任何版本", "No release published yet") : L.T($"GitHub 回應錯誤 (HTTP {code})", $"GitHub error (HTTP {code})")
                 };
             }
 
@@ -55,14 +56,14 @@ internal static class AppUpdater
             var root = JsonEx.ParseObject(json);
             if (root is null)
             {
-                return new UpdateCheckResult { Ok = false, Error = "無法解析版本資訊" };
+                return new UpdateCheckResult { Ok = false, Error = L.T("無法解析版本資訊", "Could not read the version info") };
             }
 
             var tag = (JsonEx.GetString(root, "tag_name") ?? "").Trim();
             var latestStr = tag.TrimStart('v', 'V');
             if (!TryParseVersion(latestStr, out var latestVer) || !TryParseVersion(CurrentVersion, out var currentVer))
             {
-                return new UpdateCheckResult { Ok = false, Error = $"版本格式無法辨識：{tag}" };
+                return new UpdateCheckResult { Ok = false, Error = L.T($"版本格式無法辨識：{tag}", $"Unrecognized version: {tag}") };
             }
 
             string? exeUrl = null;
@@ -103,11 +104,17 @@ internal static class AppUpdater
     public static async Task<(bool Ok, string? Error)> DownloadAndLaunchRelayAsync(UpdateCheckResult info)
     {
         if (string.IsNullOrWhiteSpace(info.DownloadUrl))
-            return (false, "找不到新版執行檔下載連結");
+            return (false, L.T("找不到新版執行檔下載連結", "The new version has no download link"));
+        if (string.IsNullOrWhiteSpace(info.Sha256Url))
+            return (false, L.T("新版沒有附驗證碼，為了安全不更新", "The new version has no checksum, so it was not installed"));
 
         var currentExe = NativeDpi.GetCurrentExePath();
         if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
-            return (false, "找不到目前執行檔路徑");
+            return (false, L.T("找不到目前執行檔路徑", "Could not find this program's file"));
+        if (!CanWriteNextTo(currentExe))
+            return (false, L.T(
+                $"小工具所在的資料夾不能寫入，沒辦法換成新版：請把它搬到可寫入的資料夾（例如「文件」）再更新\n{Path.GetDirectoryName(currentExe)}",
+                $"This program's folder is read-only, so it cannot be replaced: move it to a writable folder (for example Documents) and update again\n{Path.GetDirectoryName(currentExe)}"));
 
         var tempDir = Path.Combine(Path.GetTempPath(), "TaskbarQuotaBar_Update");
         Directory.CreateDirectory(tempDir);
@@ -124,25 +131,20 @@ internal static class AppUpdater
                 await src.CopyToAsync(dst);
             }
 
-            // Verify SHA-256 checksum if published alongside the release
-            if (!string.IsNullOrWhiteSpace(info.Sha256Url))
+            // The downloaded file must match the published SHA-256 checksum
+            var shaText = (await Http.GetStringAsync(info.Sha256Url)).Trim();
+            var expectedHash = shaText.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+            if (string.IsNullOrWhiteSpace(expectedHash) || !ComputeSha256(stagedExe).Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
             {
-                var shaText = (await Http.GetStringAsync(info.Sha256Url)).Trim();
-                var expectedHash = shaText.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-                if (!string.IsNullOrWhiteSpace(expectedHash))
-                {
-                    var actualHash = ComputeSha256(stagedExe);
-                    if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
-                    {
-                        try { File.Delete(stagedExe); } catch { }
-                        return (false, "下載檔案驗證碼不符，已取消更新");
-                    }
-                }
+                try { File.Delete(stagedExe); } catch { }
+                return (false, L.T("下載的檔案驗證碼不符，已取消更新", "The download did not match its checksum, update cancelled"));
             }
 
             // Launch hidden PowerShell relay script to wait for exit, swap exe, and relaunch
             int currentPid = Process.GetCurrentProcess().Id;
-            var psScript = BuildRelayScript(currentPid, stagedExe, currentExe);
+            var psScript = BuildRelayScript(currentPid, stagedExe, currentExe, FailedFlagPath, L.T(
+                "沒辦法覆蓋小工具的檔案（可能被防毒軟體擋住），已經開回原本的版本",
+                "Could not replace the program file (antivirus may be blocking it), so the previous version was started again"));
             var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
 
             var psi = new ProcessStartInfo
@@ -162,7 +164,7 @@ internal static class AppUpdater
         }
     }
 
-    private static string BuildRelayScript(int pid, string stagedExe, string targetExe)
+    private static string BuildRelayScript(int pid, string stagedExe, string targetExe, string failedFlag, string failedMessage)
     {
         string Esc(string s) => s.Replace("'", "''");
         return $@"
@@ -171,17 +173,64 @@ try {{ Wait-Process -Id {pid} -Timeout 15 }} catch {{}}
 Start-Sleep -Milliseconds 350
 $src = '{Esc(stagedExe)}'
 $dst = '{Esc(targetExe)}'
+$done = $false
 for ($i = 0; $i -lt 20; $i++) {{
     try {{
         Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
-        Remove-Item -LiteralPath $src -Force
-        Start-Process -FilePath $dst
+        $done = $true
         break
     }} catch {{
         Start-Sleep -Milliseconds 300
     }}
 }}
+Remove-Item -LiteralPath $src -Force
+if (-not $done) {{
+    # Leave a note for the old version to show, then bring it back
+    Set-Content -LiteralPath '{Esc(failedFlag)}' -Value '{Esc(failedMessage)}' -Encoding UTF8
+}}
+Start-Process -FilePath $dst
 ";
+    }
+
+    private static string ReadOwnVersion()
+    {
+        var v = typeof(AppUpdater).Assembly.GetName().Version;
+        return v is null ? "0.0.0" : $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
+    }
+
+    private static string FailedFlagPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarQuotaBar", "update-failed.txt");
+
+    // The reason the last update failed, shown once on the next start
+    public static string? TakeFailedUpdateReason()
+    {
+        try
+        {
+            if (!File.Exists(FailedFlagPath)) return null;
+            var text = File.ReadAllText(FailedFlagPath).Trim();
+            File.Delete(FailedFlagPath);
+            return string.IsNullOrWhiteSpace(text) ? null : text;
+        }
+        catch { return null; }
+    }
+
+    // Whether an update can replace this program where it sits
+    public static bool CanUpdateInPlace() => CanWriteNextTo(NativeDpi.GetCurrentExePath());
+
+    public static string ReadOnlyFolderMessage => L.T(
+        "小工具所在的資料夾不能寫入，要先把它搬到可寫入的資料夾（例如「文件」）才能更新",
+        "This program's folder is read-only: move it to a writable folder (for example Documents) to update");
+
+    private static bool CanWriteNextTo(string exePath)
+    {
+        try
+        {
+            var probe = Path.Combine(Path.GetDirectoryName(exePath)!, $".tqb-write-test-{Guid.NewGuid():N}");
+            File.WriteAllText(probe, "");
+            File.Delete(probe);
+            return true;
+        }
+        catch { return false; }
     }
 
     public static string ComputeSha256(string filePath)
