@@ -1608,6 +1608,8 @@ internal sealed class QuotaBarForm : Form
             Save("columns", 242, 40, (g, lf, nf, rf) =>
             {
                 f.DrawProviderColumn(g, 0, claude, true, lf, nf, rf, false, isLight);
+                using var divPen = new Pen(isLight ? Color.FromArgb(50, 0, 0, 0) : Color.FromArgb(55, 255, 255, 255), 1f);
+                g.DrawLine(divPen, 120, 6, 120, 34);
                 f.DrawProviderColumn(g, 126, ag, false, lf, nf, rf, false, isLight);
             });
             Save("rows", 224, 40, (g, lf, nf, rf) =>
@@ -1633,14 +1635,16 @@ internal sealed class QuotaBarForm : Form
     }
 
     // Claude orange, darkened on light taskbars so the text keeps 4.5:1 contrast
-    private static Color SignInColor(bool isLight) => isLight ? Color.FromArgb(176, 78, 28) : Color.FromArgb(240, 150, 110);
+    private static Color SignInColor(bool isLight) => isLight ? Color.FromArgb(160, 70, 24) : Color.FromArgb(240, 150, 110);
 
     // Shown in place of the two "--" rows when this account has to sign in: a click on the bar opens the sign-in page
     private static void DrawSignInPrompt(Graphics g, RectangleF area, Font font, bool isLight, StringAlignment align)
     {
         using var brush = new SolidBrush(SignInColor(isLight));
         using var fmt = NewFormat(align);
-        g.DrawString(L.T("登入", "Sign in"), font, brush, area, fmt);
+        // Segoe UI has no Chinese glyphs, so Chinese gets a CJK UI font in bold to match the bold numbers beside it
+        using var zhFont = L.Zh ? new Font("Microsoft JhengHei UI", font.Size, FontStyle.Bold) : null;
+        g.DrawString(L.T("登入", "Sign in"), zhFont ?? font, brush, area, fmt);
     }
 
     private void DrawProviderColumn(Graphics g, int baseX, ProviderQuota q, bool isClaude,

@@ -62,8 +62,10 @@ internal static partial class ClaudeAuth
     // Test mode only: pretend Claude is on this account
     public static string? OverrideAccountUuid { get; set; }
 
+    // TQB_ACCOUNTS_DIR lets tests use an empty folder of saved sign-ins without touching the real one
     private static string StoreDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarQuotaBar", "accounts");
+        Environment.GetEnvironmentVariable("TQB_ACCOUNTS_DIR") is { Length: > 0 } dir ? dir
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TaskbarQuotaBar", "accounts");
 
     // The account Claude is using right now (desktop app and CLI both record it in the global config)
     public static ClaudeAccount? ReadCurrentAccount()
@@ -144,19 +146,39 @@ internal static partial class ClaudeAuth
         }
     }
 
+    private static readonly object s_storeLock = new();
+
     private static void SaveStored(string uuid, Stored s)
     {
+        lock (s_storeLock)
         try
         {
             Directory.CreateDirectory(StoreDir);
             var cipher = ProtectedData.Protect(Encoding.UTF8.GetBytes(JsonEx.Serialize(s)), s_entropy, DataProtectionScope.CurrentUser);
             var path = StorePath(uuid);
-            var tmp = path + ".tmp";
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllBytes(tmp, cipher);
             File.Copy(tmp, path, overwrite: true);
             File.Delete(tmp);
         }
         catch { }
+    }
+
+    // The account whose saved sign-in was written last, i.e. the one most recently signed in
+    private static string? NewestStoredAccount()
+    {
+        try
+        {
+            if (!Directory.Exists(StoreDir)) return null;
+            foreach (var f in new DirectoryInfo(StoreDir).GetFiles("*.bin").OrderByDescending(f => f.LastWriteTimeUtc))
+            {
+                var uuid = Path.GetFileNameWithoutExtension(f.Name);
+                var s = LoadStored(uuid);
+                if (s is not null && !string.IsNullOrWhiteSpace(s.AccessToken) && !IsDead(s.RefreshToken)) return uuid;
+            }
+        }
+        catch { }
+        return null;
     }
 
     // Renewals Anthropic refused for good; not tried again until that login is replaced
@@ -220,7 +242,11 @@ internal static partial class ClaudeAuth
         {
             file.AccountUuid = await ResolveAccountAsync(http, file.AccessToken!);
             if (string.IsNullOrWhiteSpace(file.AccountUuid))
-                return new TokenResult { Account = current, Error = L.T("暫時確認不了命令列登入的是哪個帳號，稍後重試", "Could not confirm which account the CLI is signed in to, retrying later") };
+            {
+                // An expired login can't say whose it is: ignore it and use this account's own sign-in instead
+                if (file.IsExpiringSoon) file = null;
+                else return new TokenResult { Account = current, Error = L.T("暫時確認不了命令列登入的是哪個帳號，稍後重試", "Could not confirm which account the CLI is signed in to, retrying later") };
+            }
         }
         if (file is not null) RememberFileLogin(file, current);
 
@@ -229,22 +255,41 @@ internal static partial class ClaudeAuth
         {
             var account = current ?? (string.IsNullOrWhiteSpace(file!.AccountUuid) ? null : new ClaudeAccount { Uuid = file.AccountUuid!, Email = LoadStored(file.AccountUuid!)?.Email });
             var mine = string.IsNullOrWhiteSpace(file!.AccountUuid) ? null : LoadStored(file.AccountUuid!);
-            bool storeIsNewer = mine is not null && !string.IsNullOrWhiteSpace(mine.AccessToken) && !IsNewer(file, mine);
-            bool storeDiffers = mine is not null && mine.RefreshToken != file.RefreshToken && !IsDead(mine.RefreshToken);
+            bool storeUsable = mine is not null && !string.IsNullOrWhiteSpace(mine.AccessToken)
+                && mine.RefreshToken != file.RefreshToken && !IsDead(mine.RefreshToken);
+            bool preferStore = storeUsable && !IsNewer(file, mine!);
 
             // Same account in both: use whichever login is newer, so a sign-in made by clicking the bar is used
-            // even while the CLI file still holds an older one that Anthropic no longer renews
-            var r = storeIsNewer && storeDiffers
+            // even while the CLI file still holds an older one that Anthropic no longer renews; if that one is
+            // refused, the other one is tried before asking for a new sign-in
+            var r = preferStore
                 ? await FromStoreAsync(http, file.AccountUuid!, mine!, forceRefresh)
                 : await FromFileAsync(http, file, forceRefresh);
-            if (r.NeedsLogin && !storeIsNewer && storeDiffers)
-                r = await FromStoreAsync(http, file.AccountUuid!, mine!, forceRefresh);
+            if (r.NeedsLogin)
+            {
+                if (preferStore && !IsDead(file.RefreshToken)) r = await FromFileAsync(http, file, forceRefresh);
+                else if (!preferStore && storeUsable) r = await FromStoreAsync(http, file.AccountUuid!, mine!, forceRefresh);
+            }
             r.Account = account;
             return r;
         }
 
         if (current is null)
+        {
+            // Claude has no account on record yet (CLI never signed in): use the account last signed in by clicking the bar
+            var uuid = NewestStoredAccount();
+            if (uuid is not null)
+            {
+                var latest = LoadStored(uuid)!;
+                var res0 = await FromStoreAsync(http, uuid, latest, forceRefresh);
+                res0.Account = new ClaudeAccount { Uuid = uuid, Email = latest.Email };
+                return res0;
+            }
+            // Nothing of Claude on this PC at all: plain "--", nothing to sign in to
+            if (!ClaudePaths.LooksInstalled)
+                return new TokenResult { Error = L.T("這台電腦沒有 Claude Code", "Claude Code is not on this PC") };
             return new TokenResult { NeedsLogin = true, Error = NotLoggedInMessage(null) };
+        }
 
         var stored = LoadStored(current.Uuid);
         if (stored is null || string.IsNullOrWhiteSpace(stored.AccessToken))
