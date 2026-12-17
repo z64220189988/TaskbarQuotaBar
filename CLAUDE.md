@@ -22,6 +22,6 @@
 
 - 打包：`.\build.ps1`（加 `-Launch` 會換掉本機安裝的版本並重開）
 - 本機安裝位置：`%LOCALAPPDATA%\Programs\TaskbarQuotaBar\`；設定和紀錄：`%APPDATA%\TaskbarQuotaBar\`
-- 測試模式：`--test-fetch`（抓一次額度印出來）、`--test-layout`（模擬各種工作列算擺放位置）、`--test-update`
+- 測試模式：`--test-fetch`（抓一次額度印出來）、`--test-layout`（模擬各種工作列算擺放位置）、`--test-update`、`--test-render 資料夾`（四種排法 × 深淺色 × 各種狀態畫成圖，改額度條長相後逐張看；環境變數 TQB_LANG=en 看英文版）
 - 發版：改專案設定檔的版本 → 打包 → commit、push → `gh release create vX.Y.Z dist\TaskbarQuotaBar.exe dist\TaskbarQuotaBar.exe.sha256`；
   發完確認 GitHub 上最新版是這版，而且舊版開起來會跳「有新版」

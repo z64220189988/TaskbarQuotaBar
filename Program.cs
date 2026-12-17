@@ -43,6 +43,13 @@ internal static class Program
             return LayoutTest.Run();
         }
 
+        int renderIdx = Array.FindIndex(args, a => a.Equals("--test-render", StringComparison.OrdinalIgnoreCase));
+        if (renderIdx >= 0)
+        {
+            var dir = renderIdx + 1 < args.Length ? args[renderIdx + 1] : Path.Combine(Path.GetTempPath(), "TaskbarQuotaBar-render");
+            return QuotaBarForm.RenderTest(dir);
+        }
+
         using var mutex = new Mutex(true, "Local\\TaskbarQuotaBar_SingleInstance", out bool createdNew);
         if (!createdNew)
         {
@@ -567,6 +574,7 @@ internal sealed class QuotaBarForm : Form
         _claude = LoadClaudeCache(ClaudeAuth.ReadCurrentAccount()) ?? new ProviderQuota();
         ClearPassedWindows(_claude);
         ApplyAutoStart(_settings.AutoStart);
+        StartMenuShortcut.Ensure();
 
         AutoScaleMode = AutoScaleMode.None;
         TopMost = true;
@@ -1560,6 +1568,81 @@ internal sealed class QuotaBarForm : Form
 
     private static Color ErrorColor(bool isLight) => isLight ? Color.FromArgb(245, 200, 45, 45) : Color.FromArgb(245, 235, 115, 115);
 
+    // --test-render <folder>: draws every layout on dark and light taskbars, so layouts this PC can't show can still be checked
+    internal static int RenderTest(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        var f = (QuotaBarForm)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(QuotaBarForm));
+        typeof(QuotaBarForm).GetField(nameof(_settings), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(f, new AppSettings());
+
+        var ok = new ProviderQuota { Ok = true, FiveHourPercent = 32, SevenDayPercent = 76, FiveHourReset = DateTimeOffset.Now.AddHours(2), SevenDayReset = DateTimeOffset.Now.AddDays(3) };
+        var states = new (string Name, ProviderQuota Claude)[]
+        {
+            ("signin", new ProviderQuota { Ok = false, NeedsLogin = true }),
+            ("error", new ProviderQuota { Ok = false, Error = "HTTP 500" }),
+            ("ok", ok)
+        };
+        var ag = new ProviderQuota { Ok = true, FiveHourPercent = 1, SevenDayPercent = 99 };
+
+        foreach (var (name, claude) in states)
+        foreach (var isLight in new[] { false, true })
+        {
+            var bg = isLight ? Color.FromArgb(238, 238, 238) : Color.FromArgb(28, 28, 28);
+            void Save(string layout, int w, int h, Action<Graphics, Font, Font, Font> draw)
+            {
+                const int zoom = 3;
+                using var bmp = new Bitmap(w * zoom, h * zoom);
+                using var g = Graphics.FromImage(bmp);
+                g.Clear(bg);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.ScaleTransform(zoom, zoom);
+                using var labelFont = new Font("Segoe UI", 8f, FontStyle.Regular);
+                using var numFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+                using var resetFont = new Font("Segoe UI", 7.5f, FontStyle.Regular);
+                draw(g, labelFont, numFont, resetFont);
+                bmp.Save(Path.Combine(dir, $"{layout}-{name}-{(isLight ? "light" : "dark")}.png"), ImageFormat.Png);
+            }
+
+            Save("columns", 242, 40, (g, lf, nf, rf) =>
+            {
+                f.DrawProviderColumn(g, 0, claude, true, lf, nf, rf, false, isLight);
+                f.DrawProviderColumn(g, 126, ag, false, lf, nf, rf, false, isLight);
+            });
+            Save("rows", 224, 40, (g, lf, nf, rf) =>
+            {
+                DrawClaudeIcon(g, 13f, 11f, 5.2f);
+                f.DrawRow(g, 0, 2, 18, claude, lf, nf, rf, false, isLight);
+                DrawAntigravityIcon(g, 13f, 29f, 5.2f);
+                f.DrawRow(g, 0, 20, 18, ag, lf, nf, rf, false, isLight);
+            });
+            Save("narrow", 2 * NarrowColW + NarrowGap, 40, (g, lf, nf, rf) =>
+            {
+                f.DrawNarrowColumn(g, 0, claude, true, nf, isLight);
+                f.DrawNarrowColumn(g, NarrowColW + NarrowGap, ag, false, nf, isLight);
+            });
+            Save("vertical", CompactWidth, 2 * CompactBlockHeight + CompactGap, (g, lf, nf, rf) =>
+            {
+                f.DrawCompactBlock(g, 0, claude, true, lf, nf, isLight);
+                f.DrawCompactBlock(g, CompactBlockHeight + CompactGap, ag, false, lf, nf, isLight);
+            });
+        }
+        Console.WriteLine($"RENDER: wrote {Directory.GetFiles(dir, "*.png").Length} images to {dir}");
+        return 0;
+    }
+
+    // Claude orange, darkened on light taskbars so the text keeps 4.5:1 contrast
+    private static Color SignInColor(bool isLight) => isLight ? Color.FromArgb(176, 78, 28) : Color.FromArgb(240, 150, 110);
+
+    // Shown in place of the two "--" rows when this account has to sign in: a click on the bar opens the sign-in page
+    private static void DrawSignInPrompt(Graphics g, RectangleF area, Font font, bool isLight, StringAlignment align)
+    {
+        using var brush = new SolidBrush(SignInColor(isLight));
+        using var fmt = NewFormat(align);
+        g.DrawString(L.T("登入", "Sign in"), font, brush, area, fmt);
+    }
+
     private void DrawProviderColumn(Graphics g, int baseX, ProviderQuota q, bool isClaude,
         Font labelFont, Font numFont, Font resetFont, bool expanded, bool isLight)
     {
@@ -1572,6 +1655,11 @@ internal sealed class QuotaBarForm : Form
         using var rightFmt = NewFormat(StringAlignment.Far);
 
         int metricX = baseX + 22;
+        if (q.NeedsLogin)
+        {
+            DrawSignInPrompt(g, new RectangleF(metricX, 2, 88, 36), numFont, isLight, StringAlignment.Near);
+            return;
+        }
         if (!q.Ok)
         {
             using var errBrush = new SolidBrush(ErrorColor(isLight));
@@ -1592,6 +1680,11 @@ internal sealed class QuotaBarForm : Form
 
         int secondX = baseX + (expanded ? 150 : 124);
 
+        if (q.NeedsLogin)
+        {
+            DrawSignInPrompt(g, new RectangleF(baseX + 24, top, 88, rowHeight), numFont, isLight, StringAlignment.Near);
+            return;
+        }
         if (!q.Ok)
         {
             using var errBrush = new SolidBrush(ErrorColor(isLight));
@@ -1611,6 +1704,12 @@ internal sealed class QuotaBarForm : Form
         if (isClaude) DrawClaudeIcon(g, x + 7f, 20f, 5.2f);
         else DrawAntigravityIcon(g, x + 7f, 20f, 5.2f);
 
+        if (q.NeedsLogin)
+        {
+            DrawSignInPrompt(g, new RectangleF(x + 14, 2, NarrowColW - 14, 36), numFont, isLight, StringAlignment.Near);
+            return;
+        }
+
         // Starts right after the icon, so a short "--" stays next to its own icon
         using var rightFmt = NewFormat(StringAlignment.Near);
         var rows = new[] { q.FiveHourPercent, q.SevenDayPercent };
@@ -1629,6 +1728,12 @@ internal sealed class QuotaBarForm : Form
     {
         if (isClaude) DrawClaudeIcon(g, CompactWidth / 2f, y + 7f, 5.2f);
         else DrawAntigravityIcon(g, CompactWidth / 2f, y + 7f, 5.2f);
+
+        if (q.NeedsLogin)
+        {
+            DrawSignInPrompt(g, new RectangleF(0, y + 14, CompactWidth, 32), numFont, isLight, StringAlignment.Center);
+            return;
+        }
 
         using var leftFmt = NewFormat(StringAlignment.Near);
         using var rightFmt = NewFormat(StringAlignment.Far);

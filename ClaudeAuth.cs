@@ -189,6 +189,8 @@ internal static partial class ClaudeAuth
         if (string.IsNullOrWhiteSpace(file.AccountUuid)) return;
         var existing = LoadStored(file.AccountUuid!);
         if (existing is not null && existing.AccessToken == file.AccessToken && existing.RefreshToken == file.RefreshToken) return;
+        // A newer login made by clicking the bar must not be replaced by an older one still sitting in the CLI file
+        if (existing is not null && !string.IsNullOrWhiteSpace(existing.AccessToken) && !IsNewer(file, existing)) return;
         var email = current is not null && current.Uuid == file.AccountUuid ? current.Email : existing?.Email;
         SaveStored(file.AccountUuid!, new Stored
         {
@@ -226,7 +228,17 @@ internal static partial class ClaudeAuth
         if (fileMatches)
         {
             var account = current ?? (string.IsNullOrWhiteSpace(file!.AccountUuid) ? null : new ClaudeAccount { Uuid = file.AccountUuid!, Email = LoadStored(file.AccountUuid!)?.Email });
-            var r = await FromFileAsync(http, file!, forceRefresh);
+            var mine = string.IsNullOrWhiteSpace(file!.AccountUuid) ? null : LoadStored(file.AccountUuid!);
+            bool storeIsNewer = mine is not null && !string.IsNullOrWhiteSpace(mine.AccessToken) && !IsNewer(file, mine);
+            bool storeDiffers = mine is not null && mine.RefreshToken != file.RefreshToken && !IsDead(mine.RefreshToken);
+
+            // Same account in both: use whichever login is newer, so a sign-in made by clicking the bar is used
+            // even while the CLI file still holds an older one that Anthropic no longer renews
+            var r = storeIsNewer && storeDiffers
+                ? await FromStoreAsync(http, file.AccountUuid!, mine!, forceRefresh)
+                : await FromFileAsync(http, file, forceRefresh);
+            if (r.NeedsLogin && !storeIsNewer && storeDiffers)
+                r = await FromStoreAsync(http, file.AccountUuid!, mine!, forceRefresh);
             r.Account = account;
             return r;
         }
@@ -299,6 +311,10 @@ internal static partial class ClaudeAuth
         if (status == 429) return new TokenResult { RateLimited = true, Error = RateLimitedMessage };
         return new TokenResult { Error = TemporaryMessage(status > 0 ? $"HTTP {status}" : L.T("回傳格式異常", "unexpected response")) };
     }
+
+    // A renewed or new login always expires later than the one it replaces
+    private static bool IsNewer(ClaudeLogin file, Stored stored) =>
+        (file.ExpiresAt?.ToUnixTimeMilliseconds() ?? 0) > stored.ExpiresAtMs;
 
     private static bool IsDead(string? refreshToken)
     {
