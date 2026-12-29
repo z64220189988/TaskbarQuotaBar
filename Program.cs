@@ -262,7 +262,7 @@ internal sealed class QuotaFetcher
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
         req.Headers.UserAgent.ParseAdd($"TaskbarQuotaBar/{AppUpdater.CurrentVersion}");
-        var resp = await _http.SendAsync(req);
+        var resp = await HttpGuard.SendAsync(_http, req);
         var body = await resp.Content.ReadAsStringAsync();
         return (resp, body);
     }
@@ -391,7 +391,7 @@ internal sealed class QuotaFetcher
             req.Headers.Add("Connect-Protocol-Version", "1");
             req.Headers.Add("X-Codeium-Csrf-Token", csrf);
 
-            using var resp = await _insecureLocalHttp.SendAsync(req);
+            using var resp = await HttpGuard.SendAsync(_insecureLocalHttp, req);
             if (!resp.IsSuccessStatusCode) return null;
             return await resp.Content.ReadAsStringAsync();
         }
@@ -540,7 +540,9 @@ internal sealed class QuotaBarForm : Form
     private const int SW_HIDE = 0;
     private const int SW_SHOWNOACTIVATE = 4;
 
-    private readonly QuotaFetcher _fetcher = new();
+    private QuotaFetcher _fetcher = new();
+    // Longest a whole Claude or Antigravity fetch may take, sign-in renewals and retries included
+    private static readonly TimeSpan s_fetchLimit = TimeSpan.FromSeconds(80);
     private readonly AppSettings _settings;
     private readonly PetBarForm _petBar;
     private readonly System.Windows.Forms.Timer _pollTimer;
@@ -757,7 +759,7 @@ internal sealed class QuotaBarForm : Form
             var path = Path.Combine(dir, "diag.log");
             // Start over once it grows past 256 KB so it never piles up
             if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024) File.Delete(path);
-            File.AppendAllText(path, $"[{DateTime.Now:HH:mm:ss}] {msg}\r\n");
+            File.AppendAllText(path, $"[{DateTime.Now:MM-dd HH:mm:ss}] {msg}\r\n");
         }
         catch { }
     }
@@ -1282,6 +1284,7 @@ internal sealed class QuotaBarForm : Form
     {
         if (_isFetching) return;
         _isFetching = true;
+        int timeoutsBefore = HttpGuard.Timeouts;
         try
         {
             var now = DateTimeOffset.Now;
@@ -1291,8 +1294,8 @@ internal sealed class QuotaBarForm : Form
             bool accountChanged = current is not null && current.Uuid != _claude.AccountId;
             bool shouldPollClaude = forceClaude || accountChanged || now >= _nextClaudePoll;
 
-            Task<ProviderQuota>? claudeTask = shouldPollClaude ? _fetcher.FetchClaudeAsync() : null;
-            var agTask = _fetcher.FetchAntigravityAsync();
+            Task<ProviderQuota>? claudeTask = shouldPollClaude ? FetchWithinLimitAsync("Claude", _fetcher.FetchClaudeAsync) : null;
+            var agTask = FetchWithinLimitAsync("Antigravity", _fetcher.FetchAntigravityAsync);
 
             if (claudeTask is not null)
             {
@@ -1308,7 +1311,10 @@ internal sealed class QuotaBarForm : Form
                 }
                 else
                 {
-                    int waitSec = freshClaude.NeedsLogin ? 60 : freshClaude.RetryAfterSeconds
+                    WriteDiag($"claude fetch failed: {freshClaude.Error}");
+                    // No answer at all is worth trying again on the next minute tick
+                    bool timedOut = HttpGuard.Timeouts != timeoutsBefore;
+                    int waitSec = freshClaude.NeedsLogin ? 60 : timedOut && !freshClaude.IsRateLimited ? 30 : freshClaude.RetryAfterSeconds
                         ?? (freshClaude.IsRateLimited ? _claudeBackoffMinutes * 60 : 180);
                     if (freshClaude.IsRateLimited)
                     {
@@ -1351,9 +1357,32 @@ internal sealed class QuotaBarForm : Form
             UpdateTooltip();
             RenderLayered();
         }
+        catch (Exception ex)
+        {
+            WriteDiag($"refresh failed: {ex}");
+        }
         finally
         {
+            if (HttpGuard.Timeouts != timeoutsBefore)
+            {
+                // The abandoned request may still hold its connection: start the next fetch on fresh ones
+                WriteDiag("a request never finished, using new connections");
+                _fetcher = new QuotaFetcher();
+            }
             _isFetching = false;
+        }
+    }
+
+    // Runs off the UI thread and always comes back, so one stuck fetch can never stop the ones after it
+    private static async Task<ProviderQuota> FetchWithinLimitAsync(string name, Func<Task<ProviderQuota>> fetch)
+    {
+        try
+        {
+            return await HttpGuard.Within(Task.Run(fetch), s_fetchLimit, name);
+        }
+        catch (Exception ex)
+        {
+            return new ProviderQuota { Ok = false, AccountId = name == "Claude" ? ClaudeAuth.ReadCurrentAccount()?.Uuid : null, Error = ex.Message };
         }
     }
 

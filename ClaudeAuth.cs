@@ -316,7 +316,7 @@ internal static partial class ClaudeAuth
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
             req.Headers.Add("anthropic-beta", "oauth-2025-04-20");
             req.Headers.UserAgent.ParseAdd($"TaskbarQuotaBar/{AppUpdater.CurrentVersion}");
-            using var resp = await http.SendAsync(req);
+            using var resp = await HttpGuard.SendAsync(http, req);
             if (!resp.IsSuccessStatusCode) return null;
             var uuid = JsonEx.GetString(JsonEx.GetObject(JsonEx.ParseObject(await resp.Content.ReadAsStringAsync()), "account"), "uuid");
             if (string.IsNullOrWhiteSpace(uuid)) return null;
@@ -449,7 +449,7 @@ internal static partial class ClaudeAuth
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
         req.Headers.UserAgent.ParseAdd($"TaskbarQuotaBar/{AppUpdater.CurrentVersion}");
-        using var resp = await http.SendAsync(req);
+        using var resp = await HttpGuard.SendAsync(http, req);
         var body = await resp.Content.ReadAsStringAsync();
         if (!resp.IsSuccessStatusCode) return (false, null, null, default, (int)resp.StatusCode);
 
